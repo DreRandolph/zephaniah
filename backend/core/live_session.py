@@ -392,13 +392,14 @@ class LiveSessionOrchestrator:
                 approved=approved, resolved_by=source
             )
             if resolution:
+                spoken_tool = str(resolution["tool_name"]).replace("_", " ")
                 if approved:
-                    exec_summary = resolution.get("execution", {}).get("summary") or "Completed."
+                    exec_summary = resolution.get("execution", {}).get("summary") or "all set."
                     reply = (
-                        f"Authorization confirmed via {source}. Executed `{resolution['tool_name']}` — {exec_summary}"
+                        f"Authorization confirmed via {source}, and {spoken_tool} is complete: {exec_summary}"
                     )
                 else:
-                    reply = f"Authorization declined. Aborted `{resolution['tool_name']}`."
+                    reply = f"Authorization declined, so I aborted {spoken_tool} and nothing was sent."
                 return await self._finalize_reply(reply, tool_calls=[resolution], model_used="guardrail")
 
         self.memory.working.assistant_state = "reasoning"

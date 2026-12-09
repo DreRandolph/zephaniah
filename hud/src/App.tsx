@@ -13,6 +13,7 @@ import { OrbVisualizer } from './components/OrbVisualizer';
 import { SettingsModal } from './components/SettingsModal';
 import { useZephaniahSocket } from './hooks/useZephaniahSocket';
 import { getDisplayLiveModel } from './lib/connectionConfig';
+import { SPEECH_RATE_PRESETS } from './lib/speechFormatter';
 
 export function App() {
   const {
@@ -30,6 +31,8 @@ export function App() {
     voiceNeedsGesture,
     wakeCueMode,
     setWakeCueMode,
+    speechRate,
+    setSpeechRate,
     playListeningChirp,
     sendCommand,
     resolveApproval,
@@ -63,6 +66,12 @@ export function App() {
     const next = order[(order.indexOf(wakeCueMode) + 1) % order.length];
     setWakeCueMode(next);
     if (next !== 'voice') playListeningChirp();
+  };
+
+  const cycleSpeechRate = () => {
+    const idx = SPEECH_RATE_PRESETS.findIndex((r) => Math.abs(r - speechRate) < 0.01);
+    const next = SPEECH_RATE_PRESETS[(idx + 1) % SPEECH_RATE_PRESETS.length];
+    setSpeechRate(next);
   };
 
   const wakeCueLabel =
@@ -131,6 +140,17 @@ export function App() {
             >
               <span className={`h-1.5 w-1.5 rounded-full ${linkDotColor}`} />
               {linkBadgeText}
+            </button>
+
+            {/* Speech Speed Selector (default 1.65x; cycles 1.5x / 1.65x / 1.75x / 1.25x / 1.0x) */}
+            <button
+              id="speech-rate-toggle"
+              type="button"
+              onClick={cycleSpeechRate}
+              title="Adjust Zephaniah's speaking speed (1.5x / 1.65x / 1.75x / 1.25x / 1.0x)"
+              className="inline-flex items-center rounded bg-[#141820] border border-white/[0.07] px-2 py-1 font-mono-tech text-[10px] text-[#cfd5de] hover:border-[#d8a657]/45 transition-colors"
+            >
+              {speechRate}x
             </button>
 
             {/* Listening Cue Selector */}

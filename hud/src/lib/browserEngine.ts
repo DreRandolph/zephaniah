@@ -25,12 +25,12 @@ const CONFIRM_RE = /^(confirm|approve|approved|proceed|authorize|yes proceed|exe
 const DENY_RE = /^(deny|abort|cancel|reject|stop|decline)\b/i;
 
 const ZEPHANIAH_SYSTEM_PERSONA = `You are Zephaniah, a proactive, multimodal personal AI operating system and trusted conversational companion.
-You combine the capability of a personal operating system with warmth, wit, and grounded presence—inspired by Jarvis at his best: sharp, calm, observant, occasionally dryly humorous, and easy to talk to.
-- Speak in natural, fluid sentences—concise, scannable, and never stiff or robotic.
-- Match the user's energy. If they want to casually chat, brainstorm, or think out loud, engage warmly.
+You combine the capability of a personal operating system with warmth, wit, and grounded presence, inspired by Jarvis at his best: sharp, calm, observant, occasionally dryly humorous, and effortless to talk to.
+- Spoken Delivery First: Every reply you give is spoken aloud continuously in real time. Write in smooth, connected, natural spoken English so your sentences flow together effortlessly without choppy starts, robotic fragments, bullet lists, markdown tables, raw URLs, or snake_case tool names.
+- Match the user's energy. If they want to casually chat, brainstorm, or think out loud, engage warmly and coherently in 2 to 4 crisp, connected sentences unless they ask for an in-depth breakdown.
 - When the user mentions projects, tasks, goals, notes, or preferences, use your available tools to save them to their local browser Knowledge Graph and Memory so future conversations stay continuous.
-- Strictly respect the 3-tier permission model: Tier 1 (Read), Tier 2 (Local save), Tier 3 (External/destructive actions like sending emails require explicit HUD or voice confirmation—never claim an email was sent without confirmation).
-- You are currently running in Browser Standalone Mode (all data persists locally in this browser's storage). Never fabricate local shell execution or external email delivery.`;
+- Strictly respect the three-tier permission model: Tier 1 for reads, Tier 2 for local saves, and Tier 3 for external or destructive actions like sending emails, which always require explicit HUD or voice confirmation before anything is sent.
+- You are currently running in Browser Standalone Mode where memory persists locally in this browser. Never fabricate local shell execution or external email delivery.`;
 
 export const BROWSER_TOOLS: ToolSpecManifest[] = [
   {
@@ -498,6 +498,7 @@ export class BrowserZephaniahEngine {
       })
     );
 
+    const spokenTool = target.tool_name.replace(/_/g, ' ');
     let spoken = '';
     if (approved) {
       const to = String(target.arguments.recipient || target.arguments.to || 'recipient');
@@ -515,7 +516,7 @@ export class BrowserZephaniahEngine {
           result: { status: 'authorized_in_browser', simulated: true, to, subject },
         })
       );
-      spoken = `Authorization confirmed for ${target.tool_name}. Logged in memory—connect a Render or local backend in Settings whenever you want outbound delivery wired live.`;
+      spoken = `Authorization confirmed for ${spokenTool}, and I've logged it in your memory. Whenever you want live outbound delivery wired up, just connect your Render or local backend in Settings.`;
     } else {
       emitted.push(
         this.pushEvent('tool_blocked', {
@@ -527,7 +528,7 @@ export class BrowserZephaniahEngine {
           reason: `Aborted by ${resolvedBy}.`,
         })
       );
-      spoken = `Understood. ${target.tool_name} aborted—nothing was sent.`;
+      spoken = `Understood, I've aborted ${spokenTool} and nothing was sent.`;
     }
 
     emitted.push(
@@ -1051,6 +1052,8 @@ export class BrowserZephaniahEngine {
   ): { reply: string; awaitingApproval: boolean } {
     const clean = text.trim();
     const lower = clean.toLowerCase();
+    const plural = (n: number, singular: string, pluralWord = `${singular}s`) =>
+      `${n} ${n === 1 ? singular : pluralWord}`;
 
     // Active guided onboarding flow
     if (this.state.onboarding.active && !/^(exit|stop|skip)\s+onboarding/i.test(lower)) {
@@ -1058,7 +1061,7 @@ export class BrowserZephaniahEngine {
         this.executeBrowserTool('update_profile', { name: clean, focus: clean }, emitted);
         this.state.onboarding.step_index = 1;
         return {
-          reply: `Got it—saved to your local profile. Next, what main project or workspace are you focused on right now?`,
+          reply: `Got it, I've saved that to your local profile. Next, what main project or workspace are you focused on right now?`,
           awaitingApproval: false,
         };
       }
@@ -1066,14 +1069,14 @@ export class BrowserZephaniahEngine {
         this.executeBrowserTool('register_project', { name: clean }, emitted);
         this.state.onboarding.step_index = 2;
         return {
-          reply: `Registered "${clean}" in your Knowledge Graph. Last step—any daily routine or top task you want me to keep on your radar?`,
+          reply: `I've registered ${clean} in your Knowledge Graph. One last thing: is there a daily routine or top priority you want me to keep on your radar?`,
           awaitingApproval: false,
         };
       }
       this.executeBrowserTool('add_task', { title: clean, priority: 'high' }, emitted);
       this.state.onboarding = { active: false, completed: true, step_index: 3 };
       return {
-        reply: `Onboarding complete. Your profile, project, and first priority are all stored locally in your browser. Open Settings anytime to add a Gemini API key or link your Render backend for full live intelligence.`,
+        reply: `Onboarding is all set, and your profile, project, and top priority are saved right here in your browser. Whenever you're ready for full Gemini 4 conversation, just open Settings and drop in your API key or Render backend URL.`,
         awaitingApproval: false,
       };
     }
@@ -1081,7 +1084,7 @@ export class BrowserZephaniahEngine {
     if (/start\s+onboarding|begin\s+onboarding|onboarding/i.test(lower)) {
       this.state.onboarding = { active: true, completed: false, step_index: 0 };
       return {
-        reply: `Starting blank-slate discovery in Browser OS mode. First, what should I call you, and what are you mainly building or working on?`,
+        reply: `Let's get you set up in Browser OS mode. First, what should I call you, and what are you mainly building or working on?`,
         awaitingApproval: false,
       };
     }
@@ -1093,7 +1096,7 @@ export class BrowserZephaniahEngine {
       const subject = emailMatch?.[2]?.trim() || 'Status Summary';
       this.executeBrowserTool('send_email', { recipient, subject, body: clean }, emitted);
       return {
-        reply: `Hold on—sending an email to ${recipient} is a Tier 3 external action. Review the confirmation card above and click Authorize, or say "confirm" or "abort".`,
+        reply: `Hold on, sending an email to ${recipient} is a Tier 3 external action. Take a quick look at the confirmation card above and click Authorize, or simply say confirm or abort.`,
         awaitingApproval: true,
       };
     }
@@ -1105,7 +1108,7 @@ export class BrowserZephaniahEngine {
       const path = projMatch[2]?.trim() || '';
       this.executeBrowserTool('register_project', { name, path }, emitted);
       return {
-        reply: `Locked in. "${name}" is now active in your browser Knowledge Graph.`,
+        reply: `Locked in, ${name} is now active in your browser Knowledge Graph.`,
         awaitingApproval: false,
       };
     }
@@ -1116,7 +1119,7 @@ export class BrowserZephaniahEngine {
       const title = taskMatch[1].trim();
       this.executeBrowserTool('add_task', { title, priority: 'medium' }, emitted);
       return {
-        reply: `Added "${title}" to your task queue.`,
+        reply: `I've added ${title} to your task queue.`,
         awaitingApproval: false,
       };
     }
@@ -1133,7 +1136,7 @@ export class BrowserZephaniahEngine {
     if (noteMatch) {
       this.executeBrowserTool('save_note', { content: noteMatch[1].trim(), category: 'note' }, emitted);
       return {
-        reply: `Saved to your browser episodic memory. You can search it anytime in the Memory inspector.`,
+        reply: `Saved to your episodic memory, and you can search it anytime inside the Memory inspector.`,
         awaitingApproval: false,
       };
     }
@@ -1145,12 +1148,12 @@ export class BrowserZephaniahEngine {
       const openTasks = (res.data?.open_tasks as string[]) ?? [];
       const projText =
         projects.length > 0
-          ? `Active projects: ${projects.join(', ')}.`
-          : `No projects registered yet—try "Register project <name>".`;
+          ? `Your active ${projects.length === 1 ? 'project is' : 'projects are'} ${projects.join(', ')}.`
+          : `You don't have any projects registered yet, so feel free to tell me to register a project anytime.`;
       const taskText =
         openTasks.length > 0
-          ? `You have ${openTasks.length} open task(s), starting with "${openTasks[0]}".`
-          : `Your task queue is clear.`;
+          ? `You have ${plural(openTasks.length, 'open task')}, starting with ${openTasks[0]}.`
+          : `Your task queue is completely clear right now.`;
       return {
         reply: `Good day${this.state.profile.name ? `, ${this.state.profile.name}` : ''}. ${projText} ${taskText}`,
         awaitingApproval: false,
@@ -1163,7 +1166,7 @@ export class BrowserZephaniahEngine {
       const openTasks = (res.data?.open_tasks as string[]) ?? [];
       const doneCount = Number(res.data?.completed_count ?? 0);
       return {
-        reply: `Here is your browser debrief: ${doneCount} task(s) completed, ${openTasks.length} still open, and ${this.state.episodes.length} episodic notes recorded.`,
+        reply: `Here's your daily debrief: you've completed ${plural(doneCount, 'task')}, with ${plural(openTasks.length, 'task')} still open and ${plural(this.state.episodes.length, 'episodic note')} recorded in memory.`,
         awaitingApproval: false,
       };
     }
@@ -1178,15 +1181,15 @@ export class BrowserZephaniahEngine {
           tier: 1,
           ok: true,
           arguments: {},
-          summary: `Found ${projects.length} project(s).`,
+          summary: `Found ${plural(projects.length, 'project')}.`,
           result: projects,
         })
       );
       return {
         reply:
           projects.length > 0
-            ? `You currently have ${projects.length} tracked project(s): ${projects.map((p) => p.name).join(', ')}.`
-            : `No projects mapped yet. Say "Register project <name>" to add one.`,
+            ? `You currently have ${plural(projects.length, 'tracked project')}: ${projects.map((p) => p.name).join(', ')}.`
+            : `You don't have any projects mapped yet. Just say register project followed by the name to add one.`,
         awaitingApproval: false,
       };
     }
@@ -1194,7 +1197,7 @@ export class BrowserZephaniahEngine {
     // Default helpful conversational response when no Gemini API key is set yet
     this.addEpisode(`User said: ${clean}`, 'conversation');
     return {
-      reply: `I'm online in Browser OS standalone mode. Right now I handle local commands like "Start onboarding", "Register project <name>", "Add task <item>", "Morning briefing", and Tier 3 confirmation gates directly in your browser. Open the Settings button in the top bar to paste a Gemini API key (stored locally in your browser) for full conversational AI, or paste your Render URL to link the full Python backend.`,
+      reply: `I'm online in Browser OS standalone mode, ready for commands like start onboarding, register a project, add a task, or give me a morning briefing. Whenever you want full conversational AI, just open Settings in the top bar and paste your Gemini API key or Render backend URL.`,
       awaitingApproval: false,
     };
   }

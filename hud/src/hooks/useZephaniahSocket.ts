@@ -17,6 +17,12 @@ import {
   resolveEffectiveMode,
   saveConnectionConfig,
 } from '../lib/connectionConfig';
+import {
+  buildSpeechChunks,
+  formatTextForSpeech,
+  loadSpeechRate,
+  saveSpeechRate,
+} from '../lib/speechFormatter';
 
 export type WakeCueMode = 'both' | 'chirp' | 'voice';
 
@@ -34,17 +40,6 @@ const WAKE_ALIASES = [
   'zefanya',
   'zeph',
 ];
-
-function splitIntoCompleteSentences(text: string): string[] {
-  const cleaned = text
-    .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/[`*_#]/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (!cleaned) return [];
-  const matches = cleaned.match(/[^.!?]+(?:[.!?]+(?:\s+|$)|$)/g);
-  return (matches || [cleaned]).map((s) => s.trim()).filter(Boolean);
-}
 
 export function useZephaniahSocket() {
   const [connectionConfig, setConnectionConfig] = useState<ConnectionConfig>(() =>
@@ -70,6 +65,7 @@ export function useZephaniahSocket() {
   const [micActive, setMicActive] = useState(false);
   const [voiceNeedsGesture, setVoiceNeedsGesture] = useState(false);
   const [wakeCueMode, setWakeCueMode] = useState<WakeCueMode>('both');
+  const [speechRate, setSpeechRateState] = useState<number>(() => loadSpeechRate());
 
   const browserEngineRef = useRef<BrowserZephaniahEngine | null>(null);
   const getBrowserEngine = useCallback(() => {
@@ -96,9 +92,18 @@ export function useZephaniahSocket() {
   const awakeForCommandRef = useRef<boolean>(false);
   const followUpTimerRef = useRef<number | null>(null);
   const utterancesRef = useRef<SpeechSynthesisUtterance[]>([]);
+  const speechKeepAliveRef = useRef<number | null>(null);
+  const speechGenerationRef = useRef<number>(0);
   const wakeAckIndexRef = useRef<number>(0);
   const wakeCueModeRef = useRef<WakeCueMode>('both');
+  const speechRateRef = useRef<number>(speechRate);
   const pendingApprovalsRef = useRef<PendingApproval[]>([]);
+
+  const setSpeechRate = useCallback((nextRate: number) => {
+    const saved = saveSpeechRate(nextRate);
+    speechRateRef.current = saved;
+    setSpeechRateState(saved);
+  }, []);
 
   useEffect(() => {
     connectionConfigRef.current = connectionConfig;
@@ -114,8 +119,25 @@ export function useZephaniahSocket() {
   }, [wakeCueMode]);
 
   useEffect(() => {
+    speechRateRef.current = speechRate;
+  }, [speechRate]);
+
+  useEffect(() => {
     pendingApprovalsRef.current = pendingApprovals;
   }, [pendingApprovals]);
+
+  // Pre-warm browser TTS voice list (Chrome populates getVoices() asynchronously)
+  useEffect(() => {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    const warmVoices = () => {
+      window.speechSynthesis.getVoices();
+    };
+    warmVoices();
+    window.speechSynthesis.addEventListener?.('voiceschanged', warmVoices);
+    return () => {
+      window.speechSynthesis.removeEventListener?.('voiceschanged', warmVoices);
+    };
+  }, []);
 
   // ------------------------------------------------------------------
   // Crisp Web Audio Listening Chirp (D5 -> A5 soft harmonic chime)
@@ -169,16 +191,29 @@ export function useZephaniahSocket() {
   }, []);
 
   // ------------------------------------------------------------------
-  // Full-Sentence Sequential TTS (Never Cuts Off Mid-Sentence)
+  // Continuous Gapless TTS (Zero Artificial Inter-Sentence Breaks, 1.65x Default)
   // ------------------------------------------------------------------
+  const clearSpeechKeepAlive = useCallback(() => {
+    if (speechKeepAliveRef.current !== null) {
+      window.clearInterval(speechKeepAliveRef.current);
+      speechKeepAliveRef.current = null;
+    }
+  }, []);
+
   const selectCalmVoice = useCallback((): SpeechSynthesisVoice | null => {
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) return null;
     const voices = window.speechSynthesis.getVoices();
     if (!voices.length) return null;
     return (
       voices.find((v) =>
-        /daniel|george|guy|ryan|google uk english male|microsoft guy|microsoft aria/i.test(v.name)
+        /microsoft (andrew|brian|guy|ryan|christopher).*natural|google uk english male|daniel|arthur|oliver/i.test(
+          v.name
+        )
       ) ||
+      voices.find((v) =>
+        /guy|ryan|george|microsoft aria|samantha|alex/i.test(v.name)
+      ) ||
+      voices.find((v) => /^en[-_](US|GB)/i.test(v.lang)) ||
       voices.find((v) => /^en/i.test(v.lang)) ||
       voices[0]
     );
@@ -191,32 +226,39 @@ export function useZephaniahSocket() {
         return;
       }
 
-      const sentences = splitIntoCompleteSentences(text);
-      if (sentences.length === 0) {
+      const spoken = formatTextForSpeech(text);
+      const chunks = buildSpeechChunks(spoken, 850);
+      if (chunks.length === 0) {
         options?.onFinished?.();
         return;
       }
 
       // Pause speech recognition briefly while speaking so speaker output never self-cancels TTS
+      const generation = ++speechGenerationRef.current;
       isSpeakingRef.current = true;
       setAssistantState('speaking');
+      clearSpeechKeepAlive();
       try {
         recognitionRef.current?.stop();
       } catch {
         // ignore
       }
 
-      // Only cancel prior speech when starting a fresh reply (never from mic self-echo)
       window.speechSynthesis.cancel();
       utterancesRef.current = [];
 
       const voice = selectCalmVoice();
-      let idx = 0;
+      const activeRate = speechRateRef.current;
+      let finished = false;
 
       const finishAll = () => {
+        if (finished || generation !== speechGenerationRef.current) return;
+        finished = true;
+        clearSpeechKeepAlive();
         utterancesRef.current = [];
-        // 300ms acoustic tail buffer before re-enabling mic capture so room echo decays
+        // Short 260ms acoustic tail buffer before re-enabling mic capture so room echo decays
         window.setTimeout(() => {
+          if (generation !== speechGenerationRef.current) return;
           isSpeakingRef.current = false;
           if (micActiveRef.current && !userMutedRef.current && recognitionRef.current) {
             try {
@@ -233,42 +275,64 @@ export function useZephaniahSocket() {
             setAssistantState('standby');
           }
           options?.onFinished?.();
-        }, 300);
+        }, 260);
       };
 
-      const speakNext = () => {
-        if (idx >= sentences.length) {
-          finishAll();
-          return;
+      // Queue as ONE continuous utterance (or seamlessly pre-queued large blocks for >850-char replies)
+      // so the browser TTS engine flows straight through every sentence with zero inter-sentence pauses.
+      chunks.forEach((chunk, index) => {
+        const isLast = index === chunks.length - 1;
+        const utter = new SpeechSynthesisUtterance(chunk);
+        utter.rate = activeRate;
+        utter.pitch = 1.0;
+        if (voice) {
+          utter.voice = voice;
+          utter.lang = voice.lang;
         }
-        const sentence = sentences[idx++];
-        const utter = new SpeechSynthesisUtterance(sentence);
-        utter.rate = 1.0;
-        utter.pitch = 0.96;
-        if (voice) utter.voice = voice;
 
-        // Keep strong ref to prevent Chrome GC bug from dropping `onend` mid-sentence
+        // Keep strong ref to prevent Chrome GC bug from dropping `onend` mid-utterance
         utterancesRef.current.push(utter);
 
-        utter.onend = () => {
-          speakNext();
-        };
+        if (isLast) {
+          utter.onend = () => {
+            finishAll();
+          };
+        }
+
         utter.onerror = (err) => {
-          // If interrupted externally, end cleanly; otherwise finish remaining sentences
           if (err.error === 'canceled' || err.error === 'interrupted') {
-            isSpeakingRef.current = false;
-            utterancesRef.current = [];
+            if (generation === speechGenerationRef.current) {
+              clearSpeechKeepAlive();
+              isSpeakingRef.current = false;
+              utterancesRef.current = [];
+            }
             return;
           }
-          speakNext();
+          if (isLast) {
+            finishAll();
+          }
         };
 
         window.speechSynthesis.speak(utter);
-      };
+      });
 
-      speakNext();
+      // Guard against Chrome's ~15s stall bug on remote Google cloud voices during long paragraphs
+      const isChromeRemoteVoice =
+        Boolean(voice && !voice.localService) &&
+        typeof navigator !== 'undefined' &&
+        /Chrome/i.test(navigator.userAgent);
+      if (isChromeRemoteVoice && spoken.length > 260) {
+        speechKeepAliveRef.current = window.setInterval(() => {
+          if (generation !== speechGenerationRef.current || !window.speechSynthesis.speaking) {
+            clearSpeechKeepAlive();
+            return;
+          }
+          window.speechSynthesis.pause();
+          window.speechSynthesis.resume();
+        }, 11_000);
+      }
     },
-    [openFollowUpWindow, selectCalmVoice]
+    [clearSpeechKeepAlive, openFollowUpWindow, selectCalmVoice]
   );
 
   const playWakeListeningCue = useCallback(
@@ -289,12 +353,14 @@ export function useZephaniahSocket() {
   );
 
   const stopSpeechOutput = useCallback(() => {
+    speechGenerationRef.current += 1;
+    clearSpeechKeepAlive();
     isSpeakingRef.current = false;
     utterancesRef.current = [];
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.cancel();
     }
-  }, []);
+  }, [clearSpeechKeepAlive]);
 
   // ------------------------------------------------------------------
   // Hybrid State Sync (Browser Standalone OS + Remote/Local Backend)
@@ -968,6 +1034,8 @@ export function useZephaniahSocket() {
     voiceNeedsGesture,
     wakeCueMode,
     setWakeCueMode,
+    speechRate,
+    setSpeechRate,
     playListeningChirp,
     sendCommand,
     resolveApproval,
