@@ -1,0 +1,131 @@
+# ==============================================================================
+# Zephaniah Three-Tier Security & Permission Guardrails
+# Enforced inside backend/core/router.py
+#
+# Tier 1: Autonomous Read/Compute — executes immediately.
+# Tier 2: Local Mutation with Notification — executes and logs/notifies HUD.
+# Tier 3: External / Destructive Actions — halts and requires explicit voice or
+#         HUD button confirmation before execution.
+# ==============================================================================
+
+default_tier: 3  # Fail-closed: any unclassified tool requires explicit approval
+
+tiers:
+  tier_1:
+    label: "Autonomous Read / Compute"
+    requires_confirmation: false
+    notify_hud: false
+    tools:
+      # Onboarding & Memory (read)
+      - get_onboarding_status
+      - list_projects
+      - search_memory
+      - get_knowledge_graph
+      - get_working_context
+      # System Control (read-only diagnostics & vision)
+      - search_local_files
+      - list_watched_directories
+      - run_safe_diagnostic
+      - capture_screen_context
+      # Developer Studio (read-only git & repo telemetry)
+      - git_status_summary
+      - git_diff_inspect
+      - check_github_repo_status
+      - list_project_milestones
+      # Productivity (read-only calendar, tasks, synthesis)
+      - get_calendar_agenda
+      - list_tasks
+      - synthesize_document
+      - research_topic
+      # Integrations (read-only status & polling)
+      - list_integrations
+      - poll_integration_status
+      # Daily OS (briefings & routine inspection)
+      - generate_morning_briefing
+      - get_daily_debrief
+      - list_routines
+      - check_weather_and_transit
+
+  tier_2:
+    label: "Local Mutation with Notification"
+    requires_confirmation: false
+    notify_hud: true
+    tools:
+      # Onboarding & Memory (local profile & knowledge graph mutations)
+      - start_onboarding_interview
+      - record_onboarding_answer
+      - register_project
+      - upsert_knowledge_entity
+      - store_episodic_memory
+      # System Control (non-destructive local setup & file creation)
+      - watch_directory
+      - create_local_note
+      - launch_application
+      # Developer Studio (local staging & milestone management)
+      - create_project_milestone
+      - update_milestone_status
+      - git_stage_files
+      # Productivity (local tasks, deep-work blocks, drafts — never external sends)
+      - add_task
+      - complete_task
+      - schedule_deep_work_block
+      - draft_communication
+      # Integrations (registering adapters locally)
+      - register_integration
+      # Daily OS (local routine tracking)
+      - upsert_routine
+      - log_routine_completion
+      - set_deep_work_mode
+
+  tier_3:
+    label: "External / Destructive Action"
+    requires_confirmation: true
+    notify_hud: true
+    tools:
+      # System Control (arbitrary/destructive shell & file deletion)
+      - execute_shell_command
+      - delete_local_path
+      # Developer Studio (commits pushed externally / deployments)
+      - git_commit_and_push
+      - trigger_deployment_webhook
+      # Productivity (external emails, messages, calendar invites)
+      - send_communication
+      - create_external_calendar_event
+      # Integrations (outbound mutating webhooks / hardware actuation)
+      - dispatch_integration_action
+
+# Additional argument-level escalation rules evaluated by core/router.py
+shell_guardrails:
+  allowed_diagnostic_commands:
+    - ls
+    - pwd
+    - git
+    - df
+    - du
+    - uname
+    - uptime
+    - ps
+    - free
+    - which
+    - python3
+    - node
+    - wc
+    - head
+    - tail
+  blocked_patterns:
+    - "rm\\s+-rf\\s+/"
+    - "mkfs\\."
+    - "dd\\s+if="
+    - ":\\(\\)\\{\\s*:\\|:\\&\\s*\\};:"
+    - "shutdown"
+    - "reboot"
+    - "chmod\\s+-R\\s+777\\s+/"
+  escalate_to_tier_3_patterns:
+    - "\\brm\\b"
+    - "\\bmv\\b"
+    - "\\bsudo\\b"
+    - "\\bkill\\b"
+    - "\\bcurl\\b.*-X\\s*(POST|PUT|DELETE|PATCH)"
+    - "\\bgit\\s+push\\b"
+    - "\\bgit\\s+reset\\s+--hard\\b"
+    - "\\bdocker\\s+(rm|rmi|system\\s+prune)\\b"

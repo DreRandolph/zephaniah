@@ -1,0 +1,100 @@
+@import "tailwindcss";
+
+:root {
+  --bg-void: #0a0c0f;
+  --bg-surface: #111419;
+  --bg-elevated: #171b22;
+  --bg-inset: #0d1014;
+  --border-hairline: rgba(226, 232, 240, 0.08);
+  --border-strong: rgba(226, 232, 240, 0.14);
+  --text-primary: #eceff3;
+  --text-secondary: #949da9;
+  --text-muted: #616977;
+  --accent-gold: #d8a657;
+  --accent-gold-soft: rgba(216, 166, 87, 0.14);
+  --tier-1: #5fa6a2;
+  --tier-2: #d8a657;
+  --tier-3: #d96b52;
+  --font-sans: "Instrument Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-void);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+}
+
+/* Subtle tactile radial atmosphere & instrument depth without grid clichés */
+.hud-backdrop {
+  background:
+    radial-gradient(ellipse 80% 60% at 15% 0%, rgba(216, 166, 87, 0.055), transparent 60%),
+    radial-gradient(ellipse 65% 55% at 88% 100%, rgba(95, 166, 162, 0.045), transparent 60%),
+    linear-gradient(180deg, #0c0e12 0%, #090b0e 100%);
+}
+
+.hud-chassis {
+  background: linear-gradient(180deg, rgba(20, 24, 31, 0.94) 0%, rgba(14, 17, 22, 0.97) 100%);
+  border: 1px solid var(--border-hairline);
+  box-shadow:
+    0 24px 64px rgba(0, 0, 0, 0.55),
+    inset 0 1px 0 rgba(255, 255, 255, 0.04);
+}
+
+.hud-panel {
+  background: rgba(17, 20, 25, 0.85);
+  border: 1px solid var(--border-hairline);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03);
+}
+
+.hud-inset {
+  background: var(--bg-inset);
+  border: 1px solid var(--border-hairline);
+}
+
+.font-mono-tech {
+  font-family: var(--font-mono);
+}
+
+/* Minimal precision scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 157, 169, 0.22);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 157, 169, 0.36);
+}
+
+@keyframes subtleFadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-entry {
+  animation: subtleFadeIn 0.22s ease-out forwards;
+}

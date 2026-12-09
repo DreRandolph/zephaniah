@@ -1,0 +1,11 @@
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+data/
+.env
+.git/
+hud/node_modules/
+hud/dist/
+hud/src-tauri/target/

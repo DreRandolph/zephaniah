@@ -1,0 +1,54 @@
+# Core Backend & API
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+websockets>=14.0
+pydantic>=2.10.0
+pydantic-settings>=2.6.0
+python-dotenv>=1.0.1
+pyyaml>=6.0.2
+httpx>=0.28.0
+aiofiles>=24.1.0
+
+# Primary Intelligence (Gemini Multimodal Live API)
+google-genai>=1.0.0
+
+# Proactive Background Daemons
+apscheduler>=3.10.4
+
+# Local System & Workspace Control
+watchdog>=6.0.0
+pillow>=11.0.0
+numpy>=2.0.0
+
+# Testing
+pytest>=8.3.0
+pytest-asyncio>=0.24.0
+
+# --- Optional: Local Voice / Wake Word / Screen / Browser Automation ---
+# Default mode (`ZEPHANIAH_WAKEWORD_ENGINE=browser`) works hands-free in Chrome/Edge/Tauri
+# with ZERO extra Python audio installs.
+#
+# Option A (Recommended Windows/macOS local wake word — instant custom "Zephaniah" .ppn):
+# pvporcupine>=3.0.0
+# pvrecorder>=1.2.0
+#
+# Option B (100% offline local wake word, zero training, pure-Python RMS VAD):
+# faster-whisper>=1.1.0
+# sounddevice>=0.5.0
+#
+# Option C (Legacy Linux ONNX wake word):
+# openwakeword>=0.6.0
+# pyaudio>=0.2.14
+# webrtcvad-wheels>=2.0.14
+#
+# Optional desktop screen capture & browser automation:
+# mss>=9.0.1
+# pyautogui>=0.9.54
+# playwright>=1.49.0
+
+# --- Optional: Cloud Persistence Adapters ---
+# supabase>=2.10.0
+# asyncpg>=0.30.0
+# pgvector>=0.3.6
+# motor>=3.6.0
+# redis>=5.2.0

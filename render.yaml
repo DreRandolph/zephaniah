@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: zephaniah-ai-os
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: ZEPHANIAH_WAKEWORD_ENGINE
+        value: browser
+      - key: ZEPHANIAH_AUDIO_ENABLED
+        value: "false"
+      - key: ZEPHANIAH_DAEMONS_ENABLED
+        value: "true"

@@ -1,0 +1,224 @@
+import { useState } from 'react';
+import {
+  PanelRightClose,
+  PanelRightOpen,
+  ShieldCheck,
+  ShieldOff,
+} from 'lucide-react';
+import { ActionFeed } from './components/ActionFeed';
+import { CommandBar } from './components/CommandBar';
+import { KnowledgePanel } from './components/KnowledgePanel';
+import { OrbVisualizer } from './components/OrbVisualizer';
+import { useZephaniahSocket } from './hooks/useZephaniahSocket';
+
+export function App() {
+  const {
+    connected,
+    assistantState,
+    audioLevel,
+    deepWorkMode,
+    events,
+    pendingApprovals,
+    health,
+    memory,
+    tools,
+    busy,
+    micActive,
+    voiceNeedsGesture,
+    wakeCueMode,
+    setWakeCueMode,
+    playListeningChirp,
+    sendCommand,
+    resolveApproval,
+    toggleDeepWork,
+    triggerWakeWord,
+    triggerBargeIn,
+    runDaemonNow,
+    searchMemory,
+    toggleBrowserMic,
+  } = useZephaniahSocket();
+
+  const [inspectorOpen, setInspectorOpen] = useState(true);
+
+  const handleOrbClick = () => {
+    if (assistantState === 'speaking') {
+      void triggerBargeIn();
+    } else {
+      void triggerWakeWord(true);
+    }
+  };
+
+  const cycleWakeCue = () => {
+    const order = ['both', 'chirp', 'voice'] as const;
+    const next = order[(order.indexOf(wakeCueMode) + 1) % order.length];
+    setWakeCueMode(next);
+    if (next !== 'voice') playListeningChirp();
+  };
+
+  const wakeCueLabel =
+    wakeCueMode === 'both' ? 'Cue: Chirp + "Hm?"' : wakeCueMode === 'chirp' ? 'Cue: Chirp' : 'Cue: "Hm?"';
+
+  const projectCount = memory?.knowledge_graph.counts?.project ?? 0;
+  const episodeCount = health?.memory.episodic_count ?? memory?.recent_episodes.length ?? 0;
+  const modeLabel =
+    health?.live_session.mode === 'gemini_live'
+      ? `Gemini Live (${health.live_session.live_model})`
+      : 'Local Orchestrator · Standby for GEMINI_API_KEY';
+
+  return (
+    <div className="hud-backdrop flex h-screen w-screen items-center justify-center p-2 sm:p-4 overflow-hidden">
+      <main className="hud-chassis flex h-full w-full max-w-[1360px] flex-col rounded-xl overflow-hidden">
+        {/* Top Precision Status Strip */}
+        <header className="flex h-12 shrink-0 items-center justify-between border-b border-white/[0.08] px-4">
+          <div className="flex items-center gap-3 min-w-0">
+            <h1 className="text-sm font-semibold tracking-[-0.02em] text-[#eceff3]">
+              Zephaniah
+            </h1>
+            <span className="h-3.5 w-px bg-white/[0.1]" aria-hidden="true" />
+            <span className="font-mono-tech text-[11px] text-[#8e96a4] truncate">
+              {modeLabel}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {/* WebSocket Link Indicator */}
+            <div className="hidden sm:flex items-center gap-1.5 rounded bg-[#141820] border border-white/[0.07] px-2.5 py-1 font-mono-tech text-[10px] text-[#949da9]">
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  connected ? 'bg-[#5fa6a2]' : 'bg-[#d96b52]'
+                }`}
+              />
+              {connected ? 'HUD SYNCED' : 'RECONNECTING'}
+            </div>
+
+            {/* Listening Cue Selector */}
+            <button
+              id="wake-cue-toggle"
+              type="button"
+              onClick={cycleWakeCue}
+              title="Switch listening acknowledgment cue (Chirp + Voice / Chirp / Voice)"
+              className="hidden md:inline-flex items-center rounded bg-[#141820] border border-white/[0.07] px-2.5 py-1 font-mono-tech text-[10px] text-[#cfd5de] hover:border-[#d8a657]/45 transition-colors"
+            >
+              {wakeCueLabel}
+            </button>
+
+            {/* Deep Work Shield Toggle */}
+            <button
+              id="deep-work-toggle"
+              type="button"
+              onClick={() => toggleDeepWork(!deepWorkMode)}
+              className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 font-mono-tech text-[10px] uppercase tracking-wider border transition-colors ${
+                deepWorkMode
+                  ? 'bg-[#d8a657]/16 border-[#d8a657]/40 text-[#e5b86c]'
+                  : 'bg-[#141820] border-white/[0.07] text-[#8e96a4] hover:text-[#eceff3]'
+              }`}
+            >
+              {deepWorkMode ? (
+                <ShieldCheck className="h-3.5 w-3.5" />
+              ) : (
+                <ShieldOff className="h-3.5 w-3.5" />
+              )}
+              <span>Deep Work</span>
+            </button>
+
+            {/* Inspector Drawer Toggle */}
+            <button
+              id="inspector-toggle-btn"
+              type="button"
+              onClick={() => setInspectorOpen((v) => !v)}
+              title="Toggle Memory, Daemons & Guardrails Inspector"
+              className="flex h-7 w-7 items-center justify-center rounded bg-[#141820] border border-white/[0.07] text-[#949da9] hover:text-[#eceff3] transition-colors"
+            >
+              {inspectorOpen ? (
+                <PanelRightClose className="h-3.5 w-3.5" />
+              ) : (
+                <PanelRightOpen className="h-3.5 w-3.5" />
+              )}
+            </button>
+          </div>
+        </header>
+
+        {/* Main HUD Workspace */}
+        <div className="flex flex-1 min-h-0 overflow-hidden">
+          {/* Left Acoustic & Telemetry Column */}
+          <section className="hidden md:flex w-[250px] shrink-0 flex-col justify-between border-r border-white/[0.08] bg-[#0d1015]/80 p-4">
+            <OrbVisualizer
+              state={assistantState}
+              audioLevel={audioLevel}
+              micActive={micActive}
+              wakewordName={health?.wake_word.wakeword_name || 'Zephaniah'}
+              onOrbClick={handleOrbClick}
+            />
+
+            {/* Compact Working Context Telemetry Readout */}
+            <div className="space-y-2.5 border-t border-white/[0.08] pt-3.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-[#8e96a4]">Projects</span>
+                <span className="font-mono-tech text-[#eceff3]">{projectCount}</span>
+              </div>
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-[#8e96a4]">Episodic Index</span>
+                <span className="font-mono-tech text-[#eceff3]">{episodeCount}</span>
+              </div>
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-[#8e96a4]">Registered Tools</span>
+                <span className="font-mono-tech text-[#eceff3]">
+                  {health?.tools_registered ?? tools.length}
+                </span>
+              </div>
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-[#8e96a4]">Pending Tier 3</span>
+                <span
+                  className={`font-mono-tech ${
+                    pendingApprovals.length > 0 ? 'text-[#d96b52]' : 'text-[#5fa6a2]'
+                  }`}
+                >
+                  {pendingApprovals.length}
+                </span>
+              </div>
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-[#8e96a4]">Storage</span>
+                <span className="font-mono-tech uppercase text-[#949da9]">
+                  {health?.memory.active_backend || 'sqlite'}
+                </span>
+              </div>
+            </div>
+          </section>
+
+          {/* Center Dialogue, Tool Feed & Command Bar */}
+          <section className="flex flex-1 flex-col min-w-0 p-4">
+            <ActionFeed
+              events={events}
+              pendingApprovals={pendingApprovals}
+              onResolveApproval={resolveApproval}
+              onQuickPrompt={(cmd) => void sendCommand(cmd)}
+            />
+            <CommandBar
+              busy={busy}
+              micActive={micActive}
+              voiceNeedsGesture={voiceNeedsGesture}
+              onSend={sendCommand}
+              onToggleMic={toggleBrowserMic}
+              onTriggerWakeWord={() => triggerWakeWord(true)}
+            />
+          </section>
+
+          {/* Right Slide-in Memory, Daemons & Guardrails Inspector */}
+          {inspectorOpen && (
+            <div className="hidden lg:block w-[330px] shrink-0 h-full">
+              <KnowledgePanel
+                memory={memory}
+                daemons={health?.daemons.jobs ?? []}
+                tools={tools}
+                onRunDaemon={runDaemonNow}
+                onSearchMemory={searchMemory}
+              />
+            </div>
+          )}
+        </div>
+      </main>
+    </div>
+  );
+}
+
+export default App;
