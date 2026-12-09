@@ -61,6 +61,12 @@ export function formatTextForSpeech(raw: string): string {
   text = text.replace(/^\s*[-*_]{3,}\s*$/gm, ' ');
   text = text.replace(/^\s*(?:[-*•]+|\d+[.)])\s+/gm, '');
 
+  // Humanize snake_case identifiers BEFORE stripping markdown underscores
+  // (e.g. send_email -> send email, register_project -> register project)
+  text = text.replace(/\b([a-z]+(?:_[a-z0-9]+)+)\b/gi, (ident) =>
+    ident.replace(/_/g, ' ')
+  );
+
   // Strip remaining markdown formatting tokens and angle-bracket placeholders
   text = text.replace(/<([a-zA-Z0-9 _-]+)>/g, '$1');
   text = text.replace(/[`*_~#]/g, '');
@@ -71,11 +77,6 @@ export function formatTextForSpeech(raw: string): string {
     return `${numStr} ${n === 1 ? word : `${word}s`}`;
   });
   text = text.replace(/\b([a-zA-Z]+)\(s\)/g, '$1s');
-
-  // Humanize snake_case identifiers (e.g. send_email -> send email, register_project -> register project)
-  text = text.replace(/\b([a-z]+(?:_[a-z0-9]+)+)\b/gi, (ident) =>
-    ident.replace(/_/g, ' ')
-  );
 
   // Humanize common abbreviations & symbols for smooth spoken flow
   text = text
