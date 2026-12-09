@@ -2,6 +2,7 @@ import { useState } from 'react';
 import {
   PanelRightClose,
   PanelRightOpen,
+  Settings,
   ShieldCheck,
   ShieldOff,
 } from 'lucide-react';
@@ -9,6 +10,7 @@ import { ActionFeed } from './components/ActionFeed';
 import { CommandBar } from './components/CommandBar';
 import { KnowledgePanel } from './components/KnowledgePanel';
 import { OrbVisualizer } from './components/OrbVisualizer';
+import { SettingsModal } from './components/SettingsModal';
 import { useZephaniahSocket } from './hooks/useZephaniahSocket';
 
 export function App() {
@@ -36,9 +38,16 @@ export function App() {
     runDaemonNow,
     searchMemory,
     toggleBrowserMic,
+    connectionConfig,
+    effectiveMode,
+    updateConnectionConfig,
+    resetBrowserMemory,
   } = useZephaniahSocket();
 
-  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [inspectorOpen, setInspectorOpen] = useState(
+    () => (typeof window !== 'undefined' ? window.innerWidth >= 1024 : true)
+  );
+  const [settingsOpen, setSettingsOpen] = useState(false);
 
   const handleOrbClick = () => {
     if (assistantState === 'speaking') {
@@ -60,14 +69,39 @@ export function App() {
 
   const projectCount = memory?.knowledge_graph.counts?.project ?? 0;
   const episodeCount = health?.memory.episodic_count ?? memory?.recent_episodes.length ?? 0;
+
   const modeLabel =
-    health?.live_session.mode === 'gemini_live'
-      ? `Gemini Live (${health.live_session.live_model})`
-      : 'Local Orchestrator · Standby for GEMINI_API_KEY';
+    effectiveMode === 'browser'
+      ? connectionConfig.geminiApiKey
+        ? `Browser OS · Gemini (${connectionConfig.liveModel})`
+        : 'Browser OS · Add Gemini Key or Render URL in Settings'
+      : health?.live_session.mode === 'gemini_live'
+        ? `Gemini Live (${health.live_session.live_model})`
+        : connected
+          ? 'Local Orchestrator · Standby for GEMINI_API_KEY'
+          : 'Backend Offline · Click Settings to configure URL or Browser OS';
+
+  const linkBadgeText =
+    effectiveMode === 'browser'
+      ? connectionConfig.geminiApiKey
+        ? 'GEMINI BROWSER'
+        : 'BROWSER OS'
+      : connected
+        ? 'HUD SYNCED'
+        : 'RECONNECTING';
+
+  const linkDotColor =
+    effectiveMode === 'browser'
+      ? connectionConfig.geminiApiKey
+        ? 'bg-[#5fa6a2]'
+        : 'bg-[#d8a657]'
+      : connected
+        ? 'bg-[#5fa6a2]'
+        : 'bg-[#d96b52]';
 
   return (
     <div className="hud-backdrop flex h-screen w-screen items-center justify-center p-2 sm:p-4 overflow-hidden">
-      <main className="hud-chassis flex h-full w-full max-w-[1360px] flex-col rounded-xl overflow-hidden">
+      <main className="hud-chassis relative flex h-full w-full max-w-[1360px] flex-col rounded-xl overflow-hidden">
         {/* Top Precision Status Strip */}
         <header className="flex h-12 shrink-0 items-center justify-between border-b border-white/[0.08] px-4">
           <div className="flex items-center gap-3 min-w-0">
@@ -75,21 +109,28 @@ export function App() {
               Zephaniah
             </h1>
             <span className="h-3.5 w-px bg-white/[0.1]" aria-hidden="true" />
-            <span className="font-mono-tech text-[11px] text-[#8e96a4] truncate">
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              className="font-mono-tech text-[11px] text-[#8e96a4] hover:text-[#eceff3] truncate text-left transition-colors"
+              title="Open Connection & Runtime Settings"
+            >
               {modeLabel}
-            </span>
+            </button>
           </div>
 
           <div className="flex items-center gap-2">
-            {/* WebSocket Link Indicator */}
-            <div className="hidden sm:flex items-center gap-1.5 rounded bg-[#141820] border border-white/[0.07] px-2.5 py-1 font-mono-tech text-[10px] text-[#949da9]">
-              <span
-                className={`h-1.5 w-1.5 rounded-full ${
-                  connected ? 'bg-[#5fa6a2]' : 'bg-[#d96b52]'
-                }`}
-              />
-              {connected ? 'HUD SYNCED' : 'RECONNECTING'}
-            </div>
+            {/* Hybrid Runtime / WebSocket Link Indicator (opens Settings) */}
+            <button
+              id="connection-status-btn"
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              title="Configure Browser Gemini Key or Render/Local Backend URL"
+              className="hidden sm:flex items-center gap-1.5 rounded bg-[#141820] border border-white/[0.07] px-2.5 py-1 font-mono-tech text-[10px] text-[#949da9] hover:border-[#d8a657]/45 hover:text-[#eceff3] transition-colors"
+            >
+              <span className={`h-1.5 w-1.5 rounded-full ${linkDotColor}`} />
+              {linkBadgeText}
+            </button>
 
             {/* Listening Cue Selector */}
             <button
@@ -118,7 +159,18 @@ export function App() {
               ) : (
                 <ShieldOff className="h-3.5 w-3.5" />
               )}
-              <span>Deep Work</span>
+              <span className="hidden sm:inline">Deep Work</span>
+            </button>
+
+            {/* Connection & AI Settings Button */}
+            <button
+              id="settings-toggle-btn"
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              title="Connection & AI Settings (Gemini Key / Render Backend URL)"
+              className="flex h-7 w-7 items-center justify-center rounded bg-[#141820] border border-white/[0.07] text-[#949da9] hover:border-[#d8a657]/45 hover:text-[#eceff3] transition-colors"
+            >
+              <Settings className="h-3.5 w-3.5" />
             </button>
 
             {/* Inspector Drawer Toggle */}
@@ -139,7 +191,7 @@ export function App() {
         </header>
 
         {/* Main HUD Workspace */}
-        <div className="flex flex-1 min-h-0 overflow-hidden">
+        <div className="relative flex flex-1 min-h-0 overflow-hidden">
           {/* Left Acoustic & Telemetry Column */}
           <section className="hidden md:flex w-[250px] shrink-0 flex-col justify-between border-r border-white/[0.08] bg-[#0d1015]/80 p-4">
             <OrbVisualizer
@@ -179,7 +231,7 @@ export function App() {
               <div className="flex items-center justify-between text-xs">
                 <span className="text-[#8e96a4]">Storage</span>
                 <span className="font-mono-tech uppercase text-[#949da9]">
-                  {health?.memory.active_backend || 'sqlite'}
+                  {health?.memory.active_backend || (effectiveMode === 'browser' ? 'browser' : 'sqlite')}
                 </span>
               </div>
             </div>
@@ -205,18 +257,46 @@ export function App() {
 
           {/* Right Slide-in Memory, Daemons & Guardrails Inspector */}
           {inspectorOpen && (
-            <div className="hidden lg:block w-[330px] shrink-0 h-full">
-              <KnowledgePanel
-                memory={memory}
-                daemons={health?.daemons.jobs ?? []}
-                tools={tools}
-                onRunDaemon={runDaemonNow}
-                onSearchMemory={searchMemory}
-              />
-            </div>
+            <>
+              <div className="hidden lg:block w-[330px] shrink-0 h-full">
+                <KnowledgePanel
+                  memory={memory}
+                  daemons={health?.daemons.jobs ?? []}
+                  tools={tools}
+                  onRunDaemon={runDaemonNow}
+                  onSearchMemory={searchMemory}
+                />
+              </div>
+              <div
+                className="lg:hidden absolute inset-0 z-30 flex justify-end bg-black/60 backdrop-blur-[2px]"
+                onClick={(e) => {
+                  if (e.target === e.currentTarget) setInspectorOpen(false);
+                }}
+              >
+                <div className="w-[310px] max-w-[88vw] h-full shadow-2xl">
+                  <KnowledgePanel
+                    memory={memory}
+                    daemons={health?.daemons.jobs ?? []}
+                    tools={tools}
+                    onRunDaemon={runDaemonNow}
+                    onSearchMemory={searchMemory}
+                  />
+                </div>
+              </div>
+            </>
           )}
         </div>
       </main>
+
+      <SettingsModal
+        open={settingsOpen}
+        config={connectionConfig}
+        effectiveMode={effectiveMode}
+        connected={connected}
+        onClose={() => setSettingsOpen(false)}
+        onSave={updateConnectionConfig}
+        onResetBrowserMemory={resetBrowserMemory}
+      />
     </div>
   );
 }

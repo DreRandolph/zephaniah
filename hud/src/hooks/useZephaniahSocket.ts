@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AssistantState,
   HealthResponse,
@@ -7,6 +7,16 @@ import type {
   PendingApproval,
   ToolSpecManifest,
 } from '../types';
+import { BrowserZephaniahEngine, type BrowserSnapshot } from '../lib/browserEngine';
+import {
+  buildApiUrl,
+  buildWsUrl,
+  type ConnectionConfig,
+  type EffectiveRuntimeMode,
+  loadConnectionConfig,
+  resolveEffectiveMode,
+  saveConnectionConfig,
+} from '../lib/connectionConfig';
 
 export type WakeCueMode = 'both' | 'chirp' | 'voice';
 
@@ -37,6 +47,14 @@ function splitIntoCompleteSentences(text: string): string[] {
 }
 
 export function useZephaniahSocket() {
+  const [connectionConfig, setConnectionConfig] = useState<ConnectionConfig>(() =>
+    loadConnectionConfig()
+  );
+  const effectiveMode: EffectiveRuntimeMode = useMemo(
+    () => resolveEffectiveMode(connectionConfig),
+    [connectionConfig]
+  );
+
   const [connected, setConnected] = useState(false);
   const [assistantState, setAssistantState] = useState<AssistantState>('standby');
   const [audioLevel, setAudioLevel] = useState(0);
@@ -52,6 +70,17 @@ export function useZephaniahSocket() {
   const [micActive, setMicActive] = useState(false);
   const [voiceNeedsGesture, setVoiceNeedsGesture] = useState(false);
   const [wakeCueMode, setWakeCueMode] = useState<WakeCueMode>('both');
+
+  const browserEngineRef = useRef<BrowserZephaniahEngine | null>(null);
+  const getBrowserEngine = useCallback(() => {
+    if (!browserEngineRef.current) {
+      browserEngineRef.current = new BrowserZephaniahEngine();
+    }
+    return browserEngineRef.current;
+  }, []);
+
+  const connectionConfigRef = useRef<ConnectionConfig>(connectionConfig);
+  const effectiveModeRef = useRef<EffectiveRuntimeMode>(effectiveMode);
 
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
@@ -70,6 +99,11 @@ export function useZephaniahSocket() {
   const wakeAckIndexRef = useRef<number>(0);
   const wakeCueModeRef = useRef<WakeCueMode>('both');
   const pendingApprovalsRef = useRef<PendingApproval[]>([]);
+
+  useEffect(() => {
+    connectionConfigRef.current = connectionConfig;
+    effectiveModeRef.current = effectiveMode;
+  }, [connectionConfig, effectiveMode]);
 
   useEffect(() => {
     micActiveRef.current = micActive;
@@ -263,7 +297,7 @@ export function useZephaniahSocket() {
   }, []);
 
   // ------------------------------------------------------------------
-  // WebSocket State Sync
+  // Hybrid State Sync (Browser Standalone OS + Remote/Local Backend)
   // ------------------------------------------------------------------
   const applySnapshot = useCallback(
     (snap: { health?: HealthResponse; memory?: MemoryOverview; tools?: ToolSpecManifest[] }) => {
@@ -285,6 +319,15 @@ export function useZephaniahSocket() {
     []
   );
 
+  const applyBrowserSnapshot = useCallback(
+    (snap: BrowserSnapshot) => {
+      applySnapshot({ health: snap.health, memory: snap.memory, tools: snap.tools });
+      setEvents(snap.events.slice(-MAX_FEED_EVENTS));
+      setPendingApprovals(snap.pendingApprovals);
+    },
+    [applySnapshot]
+  );
+
   const sendWs = useCallback((type: string, payload: Record<string, unknown> = {}): boolean => {
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
@@ -295,14 +338,21 @@ export function useZephaniahSocket() {
   }, []);
 
   const refreshState = useCallback(async () => {
+    if (effectiveModeRef.current === 'browser') {
+      const snap = getBrowserEngine().getSnapshot(connectionConfigRef.current);
+      applyBrowserSnapshot(snap);
+      return;
+    }
+
     if (sendWs('refresh_state')) {
       return;
     }
+    const base = connectionConfigRef.current.backendUrl;
     try {
       const [healthRes, memRes, toolsRes] = await Promise.all([
-        fetch('/api/health'),
-        fetch('/api/memory/overview'),
-        fetch('/api/tools'),
+        fetch(buildApiUrl(base, '/api/health')),
+        fetch(buildApiUrl(base, '/api/memory/overview')),
+        fetch(buildApiUrl(base, '/api/tools')),
       ]);
       const h = healthRes.ok ? ((await healthRes.json()) as HealthResponse) : undefined;
       const m = memRes.ok ? ((await memRes.json()) as MemoryOverview) : undefined;
@@ -311,7 +361,25 @@ export function useZephaniahSocket() {
     } catch {
       // Backend may still be booting; reconnect loop will sync
     }
-  }, [applySnapshot, sendWs]);
+  }, [applyBrowserSnapshot, applySnapshot, getBrowserEngine, sendWs]);
+
+  const updateConnectionConfig = useCallback(
+    (next: ConnectionConfig) => {
+      const saved = saveConnectionConfig(next);
+      connectionConfigRef.current = saved;
+      effectiveModeRef.current = resolveEffectiveMode(saved);
+      setConnectionConfig(saved);
+    },
+    []
+  );
+
+  const resetBrowserMemory = useCallback(() => {
+    const engine = getBrowserEngine();
+    engine.reset();
+    if (effectiveModeRef.current === 'browser') {
+      applyBrowserSnapshot(engine.getSnapshot(connectionConfigRef.current));
+    }
+  }, [applyBrowserSnapshot, getBrowserEngine]);
 
   const ingestEvent = useCallback(
     (ev: HudEvent) => {
@@ -415,10 +483,34 @@ export function useZephaniahSocket() {
     let unmounted = false;
     let initTimer: number | null = null;
 
+    if (effectiveMode === 'browser') {
+      if (reconnectTimerRef.current) window.clearTimeout(reconnectTimerRef.current);
+      if (wsRef.current) {
+        wsRef.current.onclose = null;
+        wsRef.current.close();
+        wsRef.current = null;
+      }
+      initTimer = window.setTimeout(() => {
+        if (unmounted) return;
+        setConnected(true);
+        applyBrowserSnapshot(getBrowserEngine().getSnapshot(connectionConfig));
+      }, 0);
+      return () => {
+        unmounted = true;
+        if (initTimer) window.clearTimeout(initTimer);
+      };
+    }
+
     const connect = () => {
       if (unmounted) return;
-      const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
-      const url = `${protocol}://${window.location.host}/ws/hud`;
+      setConnected(false);
+      let url = '';
+      try {
+        url = buildWsUrl(connectionConfig.backendUrl);
+      } catch {
+        setConnected(false);
+        return;
+      }
       const ws = new WebSocket(url);
       wsRef.current = ws;
 
@@ -438,7 +530,7 @@ export function useZephaniahSocket() {
       ws.onclose = () => {
         setConnected(false);
         if (!unmounted) {
-          reconnectTimerRef.current = window.setTimeout(connect, 2000);
+          reconnectTimerRef.current = window.setTimeout(connect, 2500);
         }
       };
 
@@ -456,17 +548,50 @@ export function useZephaniahSocket() {
       unmounted = true;
       if (initTimer) window.clearTimeout(initTimer);
       if (reconnectTimerRef.current) window.clearTimeout(reconnectTimerRef.current);
-      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-        wsRef.current.close();
+      if (wsRef.current) {
+        wsRef.current.onclose = null;
+        if (
+          wsRef.current.readyState === WebSocket.OPEN ||
+          wsRef.current.readyState === WebSocket.CONNECTING
+        ) {
+          wsRef.current.close();
+        }
       }
       wsRef.current = null;
     };
-  }, [ingestEvent, refreshState]);
+  }, [
+    applyBrowserSnapshot,
+    connectionConfig,
+    effectiveMode,
+    getBrowserEngine,
+    ingestEvent,
+    refreshState,
+  ]);
 
   const sendCommand = useCallback(
     async (text: string, options?: { imageBase64?: string; preferDeepReasoning?: boolean }) => {
       if (!text.trim() && !options?.imageBase64) return;
       setBusy(true);
+
+      if (effectiveModeRef.current === 'browser') {
+        setAssistantState('reasoning');
+        try {
+          const out = await getBrowserEngine().handleCommand(
+            text,
+            options,
+            connectionConfigRef.current
+          );
+          applyBrowserSnapshot(out.snapshot);
+          if (out.spokenText && !userMutedRef.current) {
+            speakFullText(out.spokenText, { openFollowUpAfter: micActiveRef.current });
+          } else {
+            setAssistantState(out.assistantState);
+          }
+        } finally {
+          setBusy(false);
+        }
+        return;
+      }
 
       if (
         sendWs('command', {
@@ -480,8 +605,9 @@ export function useZephaniahSocket() {
         return;
       }
 
+      const base = connectionConfigRef.current.backendUrl;
       try {
-        const res = await fetch('/api/command', {
+        const res = await fetch(buildApiUrl(base, '/api/command'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -502,16 +628,34 @@ export function useZephaniahSocket() {
         setBusy(false);
       }
     },
-    [refreshState, sendWs]
+    [applyBrowserSnapshot, getBrowserEngine, refreshState, sendWs, speakFullText]
   );
 
   const resolveApproval = useCallback(
     async (approvalId: string, approved: boolean) => {
       setPendingApprovals((prev) => prev.filter((p) => p.approval_id !== approvalId));
+
+      if (effectiveModeRef.current === 'browser') {
+        const out = getBrowserEngine().resolveApproval(
+          approvalId,
+          approved,
+          'hud',
+          connectionConfigRef.current
+        );
+        applyBrowserSnapshot(out.snapshot);
+        if (out.spokenText && !userMutedRef.current) {
+          speakFullText(out.spokenText, { openFollowUpAfter: micActiveRef.current });
+        } else {
+          setAssistantState(out.assistantState);
+        }
+        return;
+      }
+
       if (sendWs('approval_decision', { approval_id: approvalId, approved })) {
         return;
       }
-      const res = await fetch(`/api/approvals/${approvalId}/resolve`, {
+      const base = connectionConfigRef.current.backendUrl;
+      const res = await fetch(buildApiUrl(base, `/api/approvals/${approvalId}/resolve`), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ approved, resolved_by: 'hud' }),
@@ -520,31 +664,39 @@ export function useZephaniahSocket() {
         await refreshState();
       }
     },
-    [refreshState, sendWs]
+    [applyBrowserSnapshot, getBrowserEngine, refreshState, sendWs, speakFullText]
   );
 
   const toggleDeepWork = useCallback(
     async (enabled: boolean) => {
       setDeepWorkMode(enabled);
+      if (effectiveModeRef.current === 'browser') {
+        const snap = getBrowserEngine().toggleDeepWork(enabled, connectionConfigRef.current);
+        applyBrowserSnapshot(snap);
+        return;
+      }
       const label = enabled ? 'Focused Engineering' : '';
       if (sendWs('deep_work', { enabled, label })) {
         return;
       }
-      await fetch('/api/deep-work', {
+      const base = connectionConfigRef.current.backendUrl;
+      await fetch(buildApiUrl(base, '/api/deep-work'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ enabled, label }),
       });
       await refreshState();
     },
-    [refreshState, sendWs]
+    [applyBrowserSnapshot, getBrowserEngine, refreshState, sendWs]
   );
 
   const triggerWakeWord = useCallback(
     async (withSpokenAck = true) => {
       playWakeListeningCue(withSpokenAck);
+      if (effectiveModeRef.current === 'browser') return;
       if (sendWs('wake_word')) return;
-      await fetch('/api/wakeword/trigger', { method: 'POST' });
+      const base = connectionConfigRef.current.backendUrl;
+      await fetch(buildApiUrl(base, '/api/wakeword/trigger'), { method: 'POST' }).catch(() => {});
     },
     [playWakeListeningCue, sendWs]
   );
@@ -553,26 +705,43 @@ export function useZephaniahSocket() {
     stopSpeechOutput();
     playListeningChirp();
     openFollowUpWindow();
+    if (effectiveModeRef.current === 'browser') return;
     if (sendWs('barge_in')) return;
-    await fetch('/api/wakeword/barge-in', { method: 'POST' });
+    const base = connectionConfigRef.current.backendUrl;
+    await fetch(buildApiUrl(base, '/api/wakeword/barge-in'), { method: 'POST' }).catch(() => {});
   }, [openFollowUpWindow, playListeningChirp, sendWs, stopSpeechOutput]);
 
   const runDaemonNow = useCallback(
     async (jobId: string) => {
+      if (effectiveModeRef.current === 'browser') {
+        const out = getBrowserEngine().runDaemonNow(jobId, connectionConfigRef.current);
+        applyBrowserSnapshot(out.snapshot);
+        return;
+      }
       if (sendWs('run_daemon', { job_id: jobId })) return;
-      await fetch(`/api/daemons/${jobId}/run`, { method: 'POST' });
+      const base = connectionConfigRef.current.backendUrl;
+      await fetch(buildApiUrl(base, `/api/daemons/${jobId}/run`), { method: 'POST' });
       await refreshState();
     },
-    [refreshState, sendWs]
+    [applyBrowserSnapshot, getBrowserEngine, refreshState, sendWs]
   );
 
-  const searchMemory = useCallback(async (query: string) => {
-    if (!query.trim()) return null;
-    const res = await fetch(`/api/memory/search?q=${encodeURIComponent(query)}`);
-    if (!res.ok) return null;
-    const data = await res.json();
-    return data.result ?? null;
-  }, []);
+  const searchMemory = useCallback(
+    async (query: string) => {
+      if (!query.trim()) return null;
+      if (effectiveModeRef.current === 'browser') {
+        return getBrowserEngine().searchMemory(query);
+      }
+      const base = connectionConfigRef.current.backendUrl;
+      const res = await fetch(
+        buildApiUrl(base, `/api/memory/search?q=${encodeURIComponent(query)}`)
+      );
+      if (!res.ok) return null;
+      const data = await res.json();
+      return data.result ?? null;
+    },
+    [getBrowserEngine]
+  );
 
   // ------------------------------------------------------------------
   // Always-On Hands-Free Voice Listener (Zero Manual Toggle Needed)
@@ -794,5 +963,9 @@ export function useZephaniahSocket() {
     searchMemory,
     toggleBrowserMic,
     refreshState,
+    connectionConfig,
+    effectiveMode,
+    updateConnectionConfig,
+    resetBrowserMemory,
   };
 }

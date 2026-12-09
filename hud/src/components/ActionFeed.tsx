@@ -217,7 +217,7 @@ export const ActionFeed: React.FC<ActionFeedProps> = ({
               {[
                 { label: 'Begin Discovery Onboarding', cmd: 'Start onboarding' },
                 { label: 'Morning Briefing', cmd: 'Generate my morning briefing' },
-                { label: 'Register Project', cmd: 'Register project Zephaniah Core in /home/antigravity/zephaniah' },
+                { label: 'Register Project', cmd: 'Register project Zephaniah Core' },
                 { label: 'Test Tier 3 Gate', cmd: 'Send email to ops@example.com with Q4 readiness summary' },
               ].map((item) => (
                 <button

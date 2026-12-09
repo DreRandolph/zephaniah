@@ -1,13 +1,13 @@
 # User Context Profile
 
-> Last synchronized: 2026-12-09 03:17 UTC
+> Last synchronized: Blank slate
 
 ## Identity & Preferences
 - **Profile:** Unconfigured
 - **Deep Work / Routines Note:** Unconfigured
 
 ## Active Projects
-- **Atlas Core** — Distributed inference engine (`/tmp/pytest-of-antigravity/pytest-4/test_tier3_voice_confirmation_0`)
+*(None configured yet.)*
 
 ## Connected Tools & Stack
 *(None configured yet.)*

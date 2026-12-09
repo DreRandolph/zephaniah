@@ -1,0 +1,1230 @@
+import type {
+  AssistantState,
+  DaemonJob,
+  EpisodicRecord,
+  HealthResponse,
+  HudEvent,
+  KnowledgeEntity,
+  MemoryOverview,
+  PendingApproval,
+  RoutineItem,
+  TaskItem,
+  ToolSpecManifest,
+} from '../types';
+import type { ConnectionConfig } from './connectionConfig';
+
+const STATE_KEY = 'zephaniah_browser_state_v1';
+const MAX_STORED_EVENTS = 120;
+
+const CONFIRM_RE = /^(confirm|approve|approved|proceed|authorize|yes proceed|execute)\b/i;
+const DENY_RE = /^(deny|abort|cancel|reject|stop|decline)\b/i;
+
+const ZEPHANIAH_SYSTEM_PERSONA = `You are Zephaniah, a proactive, multimodal personal AI operating system and trusted conversational companion.
+You combine the capability of a personal operating system with warmth, wit, and grounded presence—inspired by Jarvis at his best: sharp, calm, observant, occasionally dryly humorous, and easy to talk to.
+- Speak in natural, fluid sentences—concise, scannable, and never stiff or robotic.
+- Match the user's energy. If they want to casually chat, brainstorm, or think out loud, engage warmly.
+- When the user mentions projects, tasks, goals, notes, or preferences, use your available tools to save them to their local browser Knowledge Graph and Memory so future conversations stay continuous.
+- Strictly respect the 3-tier permission model: Tier 1 (Read), Tier 2 (Local save), Tier 3 (External/destructive actions like sending emails require explicit HUD or voice confirmation—never claim an email was sent without confirmation).
+- You are currently running in Browser Standalone Mode (all data persists locally in this browser's storage). Never fabricate local shell execution or external email delivery.`;
+
+export const BROWSER_TOOLS: ToolSpecManifest[] = [
+  {
+    name: 'memory_search',
+    module: 'browser.memory',
+    tier: 1,
+    description: 'Search episodic memory, projects, and tasks stored in browser localStorage.',
+  },
+  {
+    name: 'morning_briefing',
+    module: 'browser.daily_os',
+    tier: 1,
+    description: 'Compile a conversational executive briefing from active projects, tasks, and routines.',
+  },
+  {
+    name: 'daily_debrief',
+    module: 'browser.daily_os',
+    tier: 1,
+    description: 'Summarize today’s progress, open tasks, and tomorrow’s priorities.',
+  },
+  {
+    name: 'list_projects',
+    module: 'browser.knowledge',
+    tier: 1,
+    description: 'List all tracked projects and stack entities in the semantic knowledge graph.',
+  },
+  {
+    name: 'register_project',
+    module: 'browser.onboarding',
+    tier: 2,
+    description: 'Register or update a project inside the browser knowledge graph.',
+  },
+  {
+    name: 'add_task',
+    module: 'browser.productivity',
+    tier: 2,
+    description: 'Create a tracked task or milestone in local browser memory.',
+  },
+  {
+    name: 'complete_task',
+    module: 'browser.productivity',
+    tier: 2,
+    description: 'Mark an existing task as completed.',
+  },
+  {
+    name: 'save_note',
+    module: 'browser.memory',
+    tier: 2,
+    description: 'Store an episodic memory, preference, or note for future recall.',
+  },
+  {
+    name: 'update_profile',
+    module: 'browser.onboarding',
+    tier: 2,
+    description: 'Update user profile name, focus area, or routine preferences.',
+  },
+  {
+    name: 'send_email',
+    module: 'browser.communications',
+    tier: 3,
+    description: 'External outbound email action gated behind explicit Tier 3 voice or HUD confirmation.',
+  },
+];
+
+interface BrowserState {
+  profile: {
+    name: string;
+    focus: string;
+    timezone: string;
+  };
+  entities: KnowledgeEntity[];
+  episodes: EpisodicRecord[];
+  tasks: TaskItem[];
+  routines: RoutineItem[];
+  events: HudEvent[];
+  pendingApprovals: PendingApproval[];
+  deepWorkMode: boolean;
+  deepWorkLabel: string;
+  onboarding: {
+    active: boolean;
+    completed: boolean;
+    step_index: number;
+  };
+  daemonLastRuns: Record<string, DaemonJob['last_run']>;
+}
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function makeId(prefix: string): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}_${crypto.randomUUID().slice(0, 10)}`;
+  }
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function createInitialState(): BrowserState {
+  return {
+    profile: {
+      name: '',
+      focus: '',
+      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+    },
+    entities: [],
+    episodes: [],
+    tasks: [],
+    routines: [],
+    events: [],
+    pendingApprovals: [],
+    deepWorkMode: false,
+    deepWorkLabel: '',
+    onboarding: {
+      active: false,
+      completed: false,
+      step_index: 0,
+    },
+    daemonLastRuns: {},
+  };
+}
+
+function loadState(): BrowserState {
+  if (typeof window === 'undefined') return createInitialState();
+  try {
+    const raw = window.localStorage.getItem(STATE_KEY);
+    if (!raw) return createInitialState();
+    const parsed = JSON.parse(raw) as Partial<BrowserState>;
+    return {
+      ...createInitialState(),
+      ...parsed,
+      profile: { ...createInitialState().profile, ...(parsed.profile ?? {}) },
+      onboarding: { ...createInitialState().onboarding, ...(parsed.onboarding ?? {}) },
+      entities: Array.isArray(parsed.entities) ? parsed.entities : [],
+      episodes: Array.isArray(parsed.episodes) ? parsed.episodes : [],
+      tasks: Array.isArray(parsed.tasks) ? parsed.tasks : [],
+      routines: Array.isArray(parsed.routines) ? parsed.routines : [],
+      events: Array.isArray(parsed.events) ? parsed.events.slice(-MAX_STORED_EVENTS) : [],
+      pendingApprovals: Array.isArray(parsed.pendingApprovals) ? parsed.pendingApprovals : [],
+      daemonLastRuns: parsed.daemonLastRuns ?? {},
+    };
+  } catch {
+    return createInitialState();
+  }
+}
+
+function persistState(state: BrowserState): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(
+      STATE_KEY,
+      JSON.stringify({
+        ...state,
+        events: state.events.slice(-MAX_STORED_EVENTS),
+      })
+    );
+  } catch {
+    // storage quota exceeded or private browsing
+  }
+}
+
+function countEntities(entities: KnowledgeEntity[]): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const ent of entities) {
+    counts[ent.entity_type] = (counts[ent.entity_type] ?? 0) + 1;
+  }
+  return counts;
+}
+
+function scoreTextMatch(haystack: string, query: string): number {
+  const qTokens = query
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((t) => t.length > 1);
+  if (qTokens.length === 0) return 0;
+  const lower = haystack.toLowerCase();
+  let hits = 0;
+  for (const tok of qTokens) {
+    if (lower.includes(tok)) hits += 1;
+  }
+  return hits / qTokens.length;
+}
+
+export interface BrowserSnapshot {
+  health: HealthResponse;
+  memory: MemoryOverview;
+  tools: ToolSpecManifest[];
+  events: HudEvent[];
+  pendingApprovals: PendingApproval[];
+}
+
+export interface CommandTurnOutput {
+  emittedEvents: HudEvent[];
+  spokenText?: string;
+  assistantState: AssistantState;
+  snapshot: BrowserSnapshot;
+}
+
+export class BrowserZephaniahEngine {
+  private state: BrowserState;
+
+  constructor() {
+    this.state = loadState();
+  }
+
+  public reload(): BrowserSnapshot {
+    this.state = loadState();
+    return this.getSnapshot(null);
+  }
+
+  public reset(): BrowserSnapshot {
+    this.state = createInitialState();
+    persistState(this.state);
+    return this.getSnapshot(null);
+  }
+
+  private pushEvent(type: HudEvent['type'], payload: Record<string, unknown>): HudEvent {
+    const ev: HudEvent = {
+      id: makeId('ev'),
+      type,
+      timestamp: nowIso(),
+      payload,
+    };
+    this.state.events = [...this.state.events, ev].slice(-MAX_STORED_EVENTS);
+    return ev;
+  }
+
+  private addEpisode(summary: string, category: string, projectName: string | null = null, tags: string[] = []): void {
+    const rec: EpisodicRecord = {
+      id: makeId('ep'),
+      summary,
+      category,
+      project_name: projectName,
+      tags,
+      created_at: nowIso(),
+    };
+    this.state.episodes = [rec, ...this.state.episodes].slice(0, 120);
+  }
+
+  public getSnapshot(config: ConnectionConfig | null): BrowserSnapshot {
+    const counts = countEntities(this.state.entities);
+    const hasKey = Boolean(config?.geminiApiKey.trim());
+    const liveModel = config?.liveModel || 'gemini-2.5-flash';
+    const reasoningModel = config?.reasoningModel || 'gemini-2.5-pro';
+    const assistantState: AssistantState =
+      this.state.pendingApprovals.length > 0 ? 'awaiting_approval' : 'standby';
+
+    const working = {
+      active_window: 'Browser HUD (GitHub Pages)',
+      active_project:
+        this.state.entities.find((e) => e.entity_type === 'project')?.name ?? null,
+      deep_work_mode: this.state.deepWorkMode,
+      deep_work_label: this.state.deepWorkLabel,
+      assistant_state: assistantState,
+      recent_turn_count: this.state.events.filter((e) => e.type === 'transcript').length,
+    };
+
+    const jobs: DaemonJob[] = [
+      {
+        id: 'workspace_watcher',
+        name: 'Workspace & Project Audit',
+        next_run_time: 'On demand (Browser OS)',
+        last_run: this.state.daemonLastRuns.workspace_watcher ?? null,
+      },
+      {
+        id: 'schedule_guard',
+        name: 'Task & Routine Guard',
+        next_run_time: 'On demand (Browser OS)',
+        last_run: this.state.daemonLastRuns.schedule_guard ?? null,
+      },
+      {
+        id: 'daily_debrief',
+        name: 'Daily Debrief & Planner',
+        next_run_time: 'On demand (Browser OS)',
+        last_run: this.state.daemonLastRuns.daily_debrief ?? null,
+      },
+    ];
+
+    const health: HealthResponse = {
+      status: 'online',
+      assistant: 'Zephaniah',
+      live_session: {
+        mode: hasKey ? 'browser_gemini' : 'browser_local',
+        live_model: liveModel,
+        reasoning_model: reasoningModel,
+        voice_name: 'Browser TTS',
+        live_stream_active: false,
+        assistant_state: assistantState,
+      },
+      wake_word: {
+        wakeword_name: 'Zephaniah',
+        mode: 'browser',
+        hardware_active: false,
+        threshold: 0.55,
+        last_detection_at: null,
+      },
+      daemons: {
+        enabled: true,
+        running: true,
+        jobs,
+      },
+      memory: {
+        active_backend: 'browser',
+        sqlite_path: 'localStorage',
+        redis_connected: false,
+        supabase_configured: false,
+        mongodb_configured: false,
+        entity_counts: counts,
+        episodic_count: this.state.episodes.length,
+        working_context: working,
+      },
+      onboarding: { ...this.state.onboarding },
+      tools_registered: BROWSER_TOOLS.length,
+      pending_approvals: [...this.state.pendingApprovals],
+      hud_clients: 1,
+    };
+
+    const memory: MemoryOverview = {
+      working,
+      knowledge_graph: {
+        entities: [...this.state.entities],
+        edges: [],
+        counts,
+      },
+      recent_episodes: [...this.state.episodes],
+      tasks: [...this.state.tasks],
+      routines: [...this.state.routines],
+      calendar: [],
+      drafts: [],
+      integrations: [],
+      onboarding: { ...this.state.onboarding },
+    };
+
+    return {
+      health,
+      memory,
+      tools: BROWSER_TOOLS,
+      events: [...this.state.events],
+      pendingApprovals: [...this.state.pendingApprovals],
+    };
+  }
+
+  public toggleDeepWork(enabled: boolean, config: ConnectionConfig): BrowserSnapshot {
+    this.state.deepWorkMode = enabled;
+    this.state.deepWorkLabel = enabled ? 'Focused Engineering' : '';
+    persistState(this.state);
+    return this.getSnapshot(config);
+  }
+
+  public searchMemory(query: string): { episodes: EpisodicRecord[] } {
+    const q = query.trim();
+    if (!q) return { episodes: this.state.episodes.slice(0, 8) };
+
+    const episodeHits: EpisodicRecord[] = this.state.episodes
+      .map((ep) => ({
+        ...ep,
+        score: scoreTextMatch(`${ep.summary} ${ep.category} ${ep.project_name ?? ''} ${ep.tags.join(' ')}`, q),
+      }))
+      .filter((ep) => (ep.score ?? 0) > 0);
+
+    // Also surface matching projects & tasks as synthetic recall items
+    const entityHits: EpisodicRecord[] = this.state.entities
+      .map((ent) => ({
+        id: `hit_${ent.id}`,
+        summary: `${ent.entity_type.toUpperCase()}: ${ent.name}${ent.description ? ` — ${ent.description}` : ''}`,
+        category: ent.entity_type,
+        project_name: ent.entity_type === 'project' ? ent.name : null,
+        tags: [ent.entity_type],
+        created_at: ent.updated_at,
+        score: scoreTextMatch(`${ent.name} ${ent.description} ${ent.entity_type}`, q),
+      }))
+      .filter((ep) => (ep.score ?? 0) > 0);
+
+    const taskHits: EpisodicRecord[] = this.state.tasks
+      .map((t) => ({
+        id: `hit_${t.id}`,
+        summary: `TASK (${t.status}): ${t.title}`,
+        category: 'task',
+        project_name: t.project_name,
+        tags: ['task', t.priority],
+        created_at: nowIso(),
+        score: scoreTextMatch(`${t.title} ${t.description} ${t.project_name ?? ''}`, q),
+      }))
+      .filter((ep) => (ep.score ?? 0) > 0);
+
+    const combined = [...episodeHits, ...entityHits, ...taskHits]
+      .sort((a, b) => (b.score ?? 0) - (a.score ?? 0))
+      .slice(0, 12);
+
+    return { episodes: combined };
+  }
+
+  public runDaemonNow(jobId: string, config: ConnectionConfig): CommandTurnOutput {
+    const openTasks = this.state.tasks.filter((t) => t.status !== 'completed');
+    const projects = this.state.entities.filter((e) => e.entity_type === 'project');
+    let summary = '';
+    const findings: string[] = [];
+
+    if (jobId === 'workspace_watcher') {
+      summary =
+        projects.length > 0
+          ? `Tracking ${projects.length} project(s) in browser memory: ${projects.map((p) => p.name).join(', ')}.`
+          : 'No projects registered yet. Say "Register project <name>" to start tracking your workspace.';
+      if (projects.length === 0) findings.push('Knowledge graph is still a blank slate.');
+    } else if (jobId === 'schedule_guard') {
+      summary =
+        openTasks.length > 0
+          ? `${openTasks.length} open task(s) in your queue. Next up: "${openTasks[0].title}".`
+          : 'Schedule is clear — no open tasks or blockers queued.';
+    } else {
+      const done = this.state.tasks.filter((t) => t.status === 'completed').length;
+      summary = `Daily Debrief: ${projects.length} active project(s), ${done} completed task(s), ${openTasks.length} remaining, and ${this.state.episodes.length} memory entries indexed.`;
+    }
+
+    this.state.daemonLastRuns[jobId] = {
+      ok: true,
+      daemon: jobId,
+      timestamp: nowIso(),
+      severity: 'info',
+      summary,
+      findings,
+    };
+
+    const alertEv = this.pushEvent('daemon_alert', {
+      daemon: jobId,
+      severity: 'info',
+      summary,
+    });
+    persistState(this.state);
+
+    return {
+      emittedEvents: [alertEv],
+      assistantState: this.state.pendingApprovals.length > 0 ? 'awaiting_approval' : 'standby',
+      snapshot: this.getSnapshot(config),
+    };
+  }
+
+  public resolveApproval(
+    approvalId: string,
+    approved: boolean,
+    resolvedBy: string,
+    config: ConnectionConfig
+  ): CommandTurnOutput {
+    const target = this.state.pendingApprovals.find((p) => p.approval_id === approvalId);
+    this.state.pendingApprovals = this.state.pendingApprovals.filter(
+      (p) => p.approval_id !== approvalId
+    );
+    const emitted: HudEvent[] = [];
+
+    if (!target) {
+      persistState(this.state);
+      return {
+        emittedEvents: emitted,
+        assistantState: 'standby',
+        snapshot: this.getSnapshot(config),
+      };
+    }
+
+    emitted.push(
+      this.pushEvent('approval_resolved', {
+        approval_id: approvalId,
+        tool_name: target.tool_name,
+        approved,
+        resolved_by: resolvedBy,
+      })
+    );
+
+    let spoken = '';
+    if (approved) {
+      const to = String(target.arguments.recipient || target.arguments.to || 'recipient');
+      const subject = String(target.arguments.subject || 'Zephaniah Dispatch');
+      const note = `Authorized Tier 3 action (${target.tool_name}) for ${to} — "${subject}". Connect a Render/local backend in Settings to dispatch live outbound mail.`;
+      this.addEpisode(`Authorized ${target.tool_name} -> ${to}: ${subject}`, 'communication');
+      emitted.push(
+        this.pushEvent('tool_completed', {
+          tool_name: target.tool_name,
+          module: target.module,
+          tier: 3,
+          ok: true,
+          arguments: target.arguments,
+          summary: note,
+          result: { status: 'authorized_in_browser', simulated: true, to, subject },
+        })
+      );
+      spoken = `Authorization confirmed for ${target.tool_name}. Logged in memory—connect a Render or local backend in Settings whenever you want outbound delivery wired live.`;
+    } else {
+      emitted.push(
+        this.pushEvent('tool_blocked', {
+          tool_name: target.tool_name,
+          module: target.module,
+          tier: 3,
+          ok: false,
+          arguments: target.arguments,
+          reason: `Aborted by ${resolvedBy}.`,
+        })
+      );
+      spoken = `Understood. ${target.tool_name} aborted—nothing was sent.`;
+    }
+
+    emitted.push(
+      this.pushEvent('transcript', {
+        role: 'assistant',
+        content: spoken,
+      })
+    );
+
+    persistState(this.state);
+    return {
+      emittedEvents: emitted,
+      spokenText: spoken,
+      assistantState: this.state.pendingApprovals.length > 0 ? 'awaiting_approval' : 'standby',
+      snapshot: this.getSnapshot(config),
+    };
+  }
+
+  private executeBrowserTool(
+    toolName: string,
+    args: Record<string, unknown>,
+    emitted: HudEvent[]
+  ): { ok: boolean; summary: string; data?: Record<string, unknown>; awaitingApproval?: boolean } {
+    if (toolName === 'register_project') {
+      const name = String(args.name || '').trim() || 'Untitled Project';
+      const description = String(args.description || '').trim();
+      const localPath = String(args.path || args.local_path || '').trim();
+      const existingIdx = this.state.entities.findIndex(
+        (e) => e.entity_type === 'project' && e.name.toLowerCase() === name.toLowerCase()
+      );
+      const entity: KnowledgeEntity = {
+        id: existingIdx >= 0 ? this.state.entities[existingIdx].id : makeId('ent'),
+        entity_type: 'project',
+        name,
+        description: description || 'Tracked active workspace project.',
+        attributes: localPath ? { local_path: localPath } : {},
+        updated_at: nowIso(),
+      };
+      if (existingIdx >= 0) {
+        this.state.entities[existingIdx] = entity;
+      } else {
+        this.state.entities = [entity, ...this.state.entities];
+      }
+      this.addEpisode(
+        `Registered project "${name}"${localPath ? ` (${localPath})` : ''}.`,
+        'project',
+        name,
+        ['project']
+      );
+      const summary = `Registered project "${name}" in browser knowledge graph.`;
+      emitted.push(
+        this.pushEvent('tool_completed', {
+          tool_name: 'register_project',
+          module: 'browser.onboarding',
+          tier: 2,
+          ok: true,
+          arguments: args,
+          summary,
+          result: entity,
+        })
+      );
+      return { ok: true, summary, data: { entity } };
+    }
+
+    if (toolName === 'add_task') {
+      const title = String(args.title || '').trim();
+      const priority = String(args.priority || 'medium').toLowerCase();
+      const projectName = args.project_name ? String(args.project_name) : null;
+      const task: TaskItem = {
+        id: makeId('task'),
+        title: title || 'Untitled task',
+        description: String(args.description || ''),
+        project_name: projectName,
+        status: 'open',
+        priority: ['high', 'medium', 'low'].includes(priority) ? priority : 'medium',
+        due_at: args.due_at ? String(args.due_at) : null,
+        is_milestone: Boolean(args.is_milestone),
+      };
+      this.state.tasks = [task, ...this.state.tasks];
+      this.addEpisode(`Added task: ${task.title} (${task.priority}).`, 'task', projectName, ['task']);
+      const summary = `Added task "${task.title}" (${task.priority} priority).`;
+      emitted.push(
+        this.pushEvent('tool_completed', {
+          tool_name: 'add_task',
+          module: 'browser.productivity',
+          tier: 2,
+          ok: true,
+          arguments: args,
+          summary,
+          result: task,
+        })
+      );
+      return { ok: true, summary, data: { task } };
+    }
+
+    if (toolName === 'complete_task') {
+      const query = String(args.title || '').trim().toLowerCase();
+      const match = this.state.tasks.find(
+        (t) => t.status !== 'completed' && (!query || t.title.toLowerCase().includes(query))
+      );
+      if (!match) {
+        return { ok: false, summary: 'No matching open task found.' };
+      }
+      match.status = 'completed';
+      this.addEpisode(`Completed task: ${match.title}.`, 'task', match.project_name, ['completed']);
+      const summary = `Marked "${match.title}" complete.`;
+      emitted.push(
+        this.pushEvent('tool_completed', {
+          tool_name: 'complete_task',
+          module: 'browser.productivity',
+          tier: 2,
+          ok: true,
+          arguments: args,
+          summary,
+          result: match,
+        })
+      );
+      return { ok: true, summary, data: { task: match } };
+    }
+
+    if (toolName === 'save_note') {
+      const content = String(args.content || args.note || '').trim();
+      const category = String(args.category || 'note').trim();
+      const entityType = String(args.entity_type || '').trim();
+      if (entityType && args.name) {
+        this.state.entities = [
+          {
+            id: makeId('ent'),
+            entity_type: entityType,
+            name: String(args.name),
+            description: content,
+            attributes: {},
+            updated_at: nowIso(),
+          },
+          ...this.state.entities,
+        ];
+      }
+      this.addEpisode(content || 'Saved note.', category, null, [category]);
+      const summary = `Saved to episodic memory (${category}).`;
+      emitted.push(
+        this.pushEvent('tool_completed', {
+          tool_name: 'save_note',
+          module: 'browser.memory',
+          tier: 2,
+          ok: true,
+          arguments: args,
+          summary,
+        })
+      );
+      return { ok: true, summary };
+    }
+
+    if (toolName === 'update_profile') {
+      if (args.name) this.state.profile.name = String(args.name).trim();
+      if (args.focus) this.state.profile.focus = String(args.focus).trim();
+      this.addEpisode(
+        `Updated user profile: ${[this.state.profile.name, this.state.profile.focus].filter(Boolean).join(' · ')}`,
+        'onboarding'
+      );
+      const summary = 'Updated local profile context.';
+      emitted.push(
+        this.pushEvent('tool_completed', {
+          tool_name: 'update_profile',
+          module: 'browser.onboarding',
+          tier: 2,
+          ok: true,
+          arguments: args,
+          summary,
+        })
+      );
+      return { ok: true, summary, data: { profile: this.state.profile } };
+    }
+
+    if (toolName === 'morning_briefing' || toolName === 'daily_debrief') {
+      const projects = this.state.entities.filter((e) => e.entity_type === 'project');
+      const openTasks = this.state.tasks.filter((t) => t.status !== 'completed');
+      const completedTasks = this.state.tasks.filter((t) => t.status === 'completed');
+      const nowStr = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+      const summary =
+        toolName === 'morning_briefing'
+          ? `Briefing at ${nowStr}: ${projects.length} active project(s), ${openTasks.length} open task(s).`
+          : `Debrief at ${nowStr}: ${completedTasks.length} completed, ${openTasks.length} open, ${this.state.episodes.length} memory entries.`;
+      emitted.push(
+        this.pushEvent('tool_completed', {
+          tool_name: toolName,
+          module: 'browser.daily_os',
+          tier: 1,
+          ok: true,
+          arguments: args,
+          summary,
+          result: {
+            projects: projects.map((p) => p.name),
+            open_tasks: openTasks.map((t) => `${t.title} (${t.priority})`),
+            completed_count: completedTasks.length,
+            deep_work_mode: this.state.deepWorkMode,
+          },
+        })
+      );
+      return {
+        ok: true,
+        summary,
+        data: {
+          time: nowStr,
+          projects: projects.map((p) => p.name),
+          open_tasks: openTasks.map((t) => t.title),
+          completed_count: completedTasks.length,
+        },
+      };
+    }
+
+    if (toolName === 'send_email') {
+      const recipient = String(args.recipient || args.to || 'ops@example.com').trim();
+      const subject = String(args.subject || 'Outbound message').trim();
+      const body = String(args.body || '').trim();
+      const approval: PendingApproval = {
+        approval_id: makeId('apr'),
+        tool_name: 'send_email',
+        module: 'browser.communications',
+        tier: 3,
+        arguments: { recipient, subject, body: body || '(Draft ready for confirmation)' },
+        risk_summary: `Outbound external communication to ${recipient} ("${subject}") requires explicit Tier 3 confirmation before dispatch.`,
+        created_at: nowIso(),
+        expires_at: new Date(Date.now() + 120_000).toISOString(),
+        status: 'pending',
+      };
+      this.state.pendingApprovals = [approval, ...this.state.pendingApprovals];
+      emitted.push(
+        this.pushEvent('approval_required', approval as unknown as Record<string, unknown>)
+      );
+      return {
+        ok: true,
+        awaitingApproval: true,
+        summary: `Paused at Tier 3 Gate awaiting confirmation to email ${recipient}.`,
+        data: { approval_id: approval.approval_id, recipient, subject },
+      };
+    }
+
+    return { ok: false, summary: `Unknown tool: ${toolName}` };
+  }
+
+  private buildContextSummary(): string {
+    const projects = this.state.entities
+      .filter((e) => e.entity_type === 'project')
+      .map((p) => `- ${p.name}${p.description ? `: ${p.description}` : ''}`)
+      .join('\n');
+    const tasks = this.state.tasks
+      .slice(0, 10)
+      .map((t) => `- [${t.status === 'completed' ? 'x' : ' '}] ${t.title} (${t.priority})`)
+      .join('\n');
+    const episodes = this.state.episodes
+      .slice(0, 8)
+      .map((e) => `- (${e.category}) ${e.summary}`)
+      .join('\n');
+
+    return [
+      `Current local time: ${new Date().toLocaleString()} (${this.state.profile.timezone})`,
+      `User profile: ${this.state.profile.name || 'Unconfigured'} | Focus: ${this.state.profile.focus || 'Unconfigured'}`,
+      `Deep Work Mode: ${this.state.deepWorkMode ? 'ACTIVE (keep responses brief)' : 'Off'}`,
+      `Active Projects:\n${projects || '(None yet)'}`,
+      `Tasks:\n${tasks || '(None yet)'}`,
+      `Recent Episodic Memory:\n${episodes || '(Blank slate)'}`,
+    ].join('\n\n');
+  }
+
+  private async runGeminiBrowserTurn(
+    text: string,
+    imageBase64: string | undefined,
+    preferDeepReasoning: boolean,
+    config: ConnectionConfig,
+    emitted: HudEvent[]
+  ): Promise<{ reply: string; awaitingApproval: boolean }> {
+    const model = preferDeepReasoning ? config.reasoningModel : config.liveModel;
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+
+    // Build short recent conversation history from prior transcript events (excluding the current turn already pushed)
+    const priorTranscripts = this.state.events
+      .slice(0, -1)
+      .filter((e) => e.type === 'transcript')
+      .slice(-12);
+
+    const contents: Array<{ role: string; parts: Array<Record<string, unknown>> }> = [];
+    for (const ev of priorTranscripts) {
+      const role = ev.payload.role === 'assistant' ? 'model' : 'user';
+      const content = String(ev.payload.content || '').trim();
+      if (!content) continue;
+      contents.push({ role, parts: [{ text: content }] });
+    }
+
+    const userParts: Array<Record<string, unknown>> = [];
+    if (text.trim()) {
+      userParts.push({ text: text.trim() });
+    }
+    if (imageBase64) {
+      const match = /^data:([^;]+);base64,(.+)$/.exec(imageBase64);
+      if (match) {
+        userParts.push({
+          inlineData: { mimeType: match[1], data: match[2] },
+        });
+      }
+    }
+    if (userParts.length === 0) {
+      userParts.push({ text: 'Analyze the attached image.' });
+    }
+    contents.push({ role: 'user', parts: userParts });
+
+    const functionDeclarations = [
+      {
+        name: 'register_project',
+        description: 'Register or update an active user project in the Knowledge Graph.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            name: { type: 'STRING', description: 'Project name' },
+            description: { type: 'STRING', description: 'Short project summary' },
+            path: { type: 'STRING', description: 'Optional local path or repo URL' },
+          },
+          required: ['name'],
+        },
+      },
+      {
+        name: 'add_task',
+        description: 'Add a task or milestone to the user task queue.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            title: { type: 'STRING', description: 'Task title' },
+            priority: { type: 'STRING', description: 'high, medium, or low' },
+            project_name: { type: 'STRING', description: 'Optional project name' },
+          },
+          required: ['title'],
+        },
+      },
+      {
+        name: 'complete_task',
+        description: 'Mark an existing task as completed.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            title: { type: 'STRING', description: 'Partial or full title of the task' },
+          },
+          required: ['title'],
+        },
+      },
+      {
+        name: 'save_note',
+        description: 'Save a note, preference, goal, or episodic memory entry.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            content: { type: 'STRING', description: 'Information to remember' },
+            category: { type: 'STRING', description: 'Category such as note, goal, routine, preference' },
+            entity_type: { type: 'STRING', description: 'Optional knowledge graph entity type (tool, goal, routine)' },
+            name: { type: 'STRING', description: 'Optional short entity label if entity_type is provided' },
+          },
+          required: ['content'],
+        },
+      },
+      {
+        name: 'update_profile',
+        description: 'Save the user name or primary focus discovered during conversation or onboarding.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            name: { type: 'STRING', description: 'User preferred name' },
+            focus: { type: 'STRING', description: 'Main role or current focus' },
+          },
+        },
+      },
+      {
+        name: 'morning_briefing',
+        description: 'Gather active projects and open tasks for a morning executive briefing.',
+        parameters: { type: 'OBJECT', properties: {} },
+      },
+      {
+        name: 'daily_debrief',
+        description: 'Gather completed/open tasks and memory stats for an evening debrief.',
+        parameters: { type: 'OBJECT', properties: {} },
+      },
+      {
+        name: 'send_email',
+        description: 'Queue an outbound email behind a Tier 3 Confirmation Gate for explicit user approval.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            recipient: { type: 'STRING', description: 'Email recipient' },
+            subject: { type: 'STRING', description: 'Email subject' },
+            body: { type: 'STRING', description: 'Email message body' },
+          },
+          required: ['recipient', 'subject'],
+        },
+      },
+    ];
+
+    const callApi = async (turnContents: typeof contents) => {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': config.geminiApiKey.trim(),
+        },
+        body: JSON.stringify({
+          systemInstruction: {
+            parts: [
+              {
+                text: `${ZEPHANIAH_SYSTEM_PERSONA}\n\n---\n\n${this.buildContextSummary()}`,
+              },
+            ],
+          },
+          contents: turnContents,
+          tools: [{ functionDeclarations }],
+        }),
+      });
+      if (!res.ok) {
+        const errBody = await res.text().catch(() => '');
+        throw new Error(`Gemini API HTTP ${res.status}: ${errBody.slice(0, 180) || res.statusText}`);
+      }
+      return (await res.json()) as {
+        candidates?: Array<{
+          content?: {
+            parts?: Array<{
+              text?: string;
+              functionCall?: { name: string; args?: Record<string, unknown> };
+            }>;
+          };
+        }>;
+      };
+    };
+
+    const first = await callApi(contents);
+    const parts = first.candidates?.[0]?.content?.parts ?? [];
+    const fnCalls = parts.filter((p) => p.functionCall);
+    let awaitingApproval = false;
+
+    if (fnCalls.length > 0) {
+      const responseParts: Array<Record<string, unknown>> = [];
+      for (const p of fnCalls) {
+        const fc = p.functionCall!;
+        const outcome = this.executeBrowserTool(fc.name, fc.args ?? {}, emitted);
+        if (outcome.awaitingApproval) awaitingApproval = true;
+        responseParts.push({
+          functionResponse: {
+            name: fc.name,
+            response: outcome,
+          },
+        });
+      }
+
+      const secondContents = [
+        ...contents,
+        { role: 'model', parts: parts as Array<Record<string, unknown>> },
+        { role: 'user', parts: responseParts },
+      ];
+      const second = await callApi(secondContents);
+      const replyText = (second.candidates?.[0]?.content?.parts ?? [])
+        .map((p) => p.text ?? '')
+        .join('')
+        .trim();
+      return {
+        reply: replyText || 'Done — your local memory and HUD have been updated.',
+        awaitingApproval,
+      };
+    }
+
+    const replyText = parts
+      .map((p) => p.text ?? '')
+      .join('')
+      .trim();
+    return {
+      reply: replyText || 'I heard you, though Gemini returned an empty response. Try phrasing that again.',
+      awaitingApproval,
+    };
+  }
+
+  private runLocalFallbackTurn(
+    text: string,
+    emitted: HudEvent[]
+  ): { reply: string; awaitingApproval: boolean } {
+    const clean = text.trim();
+    const lower = clean.toLowerCase();
+
+    // Active guided onboarding flow
+    if (this.state.onboarding.active && !/^(exit|stop|skip)\s+onboarding/i.test(lower)) {
+      if (this.state.onboarding.step_index === 0) {
+        this.executeBrowserTool('update_profile', { name: clean, focus: clean }, emitted);
+        this.state.onboarding.step_index = 1;
+        return {
+          reply: `Got it—saved to your local profile. Next, what main project or workspace are you focused on right now?`,
+          awaitingApproval: false,
+        };
+      }
+      if (this.state.onboarding.step_index === 1) {
+        this.executeBrowserTool('register_project', { name: clean }, emitted);
+        this.state.onboarding.step_index = 2;
+        return {
+          reply: `Registered "${clean}" in your Knowledge Graph. Last step—any daily routine or top task you want me to keep on your radar?`,
+          awaitingApproval: false,
+        };
+      }
+      this.executeBrowserTool('add_task', { title: clean, priority: 'high' }, emitted);
+      this.state.onboarding = { active: false, completed: true, step_index: 3 };
+      return {
+        reply: `Onboarding complete. Your profile, project, and first priority are all stored locally in your browser. Open Settings anytime to add a Gemini API key or link your Render backend for full live intelligence.`,
+        awaitingApproval: false,
+      };
+    }
+
+    if (/start\s+onboarding|begin\s+onboarding|onboarding/i.test(lower)) {
+      this.state.onboarding = { active: true, completed: false, step_index: 0 };
+      return {
+        reply: `Starting blank-slate discovery in Browser OS mode. First, what should I call you, and what are you mainly building or working on?`,
+        awaitingApproval: false,
+      };
+    }
+
+    // Tier 3 email gate
+    const emailMatch = /send\s+(?:an?\s+)?email\s+to\s+([^\s,]+)(?:\s+(?:with|about|saying|:)\s+(.+))?/i.exec(clean);
+    if (emailMatch || /\bsend email\b/i.test(lower)) {
+      const recipient = emailMatch?.[1] || 'ops@example.com';
+      const subject = emailMatch?.[2]?.trim() || 'Status Summary';
+      this.executeBrowserTool('send_email', { recipient, subject, body: clean }, emitted);
+      return {
+        reply: `Hold on—sending an email to ${recipient} is a Tier 3 external action. Review the confirmation card above and click Authorize, or say "confirm" or "abort".`,
+        awaitingApproval: true,
+      };
+    }
+
+    // Register project
+    const projMatch = /(?:register|add|create)\s+project\s+(.+?)(?:\s+in\s+(.+))?$/i.exec(clean);
+    if (projMatch) {
+      const name = projMatch[1].trim();
+      const path = projMatch[2]?.trim() || '';
+      this.executeBrowserTool('register_project', { name, path }, emitted);
+      return {
+        reply: `Locked in. "${name}" is now active in your browser Knowledge Graph.`,
+        awaitingApproval: false,
+      };
+    }
+
+    // Add task
+    const taskMatch = /^(?:add\s+task|todo|remind\s+me\s+to)\s+(.+)$/i.exec(clean);
+    if (taskMatch) {
+      const title = taskMatch[1].trim();
+      this.executeBrowserTool('add_task', { title, priority: 'medium' }, emitted);
+      return {
+        reply: `Added "${title}" to your task queue.`,
+        awaitingApproval: false,
+      };
+    }
+
+    // Complete task
+    const doneMatch = /^(?:complete|finish|done\s+with)\s+(?:task\s+)?(.+)$/i.exec(clean);
+    if (doneMatch) {
+      const res = this.executeBrowserTool('complete_task', { title: doneMatch[1].trim() }, emitted);
+      return { reply: res.summary, awaitingApproval: false };
+    }
+
+    // Save note / remember
+    const noteMatch = /^(?:remember|note|save\s+note)\s+(?:that\s+)?(.+)$/i.exec(clean);
+    if (noteMatch) {
+      this.executeBrowserTool('save_note', { content: noteMatch[1].trim(), category: 'note' }, emitted);
+      return {
+        reply: `Saved to your browser episodic memory. You can search it anytime in the Memory inspector.`,
+        awaitingApproval: false,
+      };
+    }
+
+    // Morning briefing
+    if (/morning\s+briefing|briefing/i.test(lower)) {
+      const res = this.executeBrowserTool('morning_briefing', {}, emitted);
+      const projects = (res.data?.projects as string[]) ?? [];
+      const openTasks = (res.data?.open_tasks as string[]) ?? [];
+      const projText =
+        projects.length > 0
+          ? `Active projects: ${projects.join(', ')}.`
+          : `No projects registered yet—try "Register project <name>".`;
+      const taskText =
+        openTasks.length > 0
+          ? `You have ${openTasks.length} open task(s), starting with "${openTasks[0]}".`
+          : `Your task queue is clear.`;
+      return {
+        reply: `Good day${this.state.profile.name ? `, ${this.state.profile.name}` : ''}. ${projText} ${taskText}`,
+        awaitingApproval: false,
+      };
+    }
+
+    // Daily debrief
+    if (/daily\s+debrief|debrief/i.test(lower)) {
+      const res = this.executeBrowserTool('daily_debrief', {}, emitted);
+      const openTasks = (res.data?.open_tasks as string[]) ?? [];
+      const doneCount = Number(res.data?.completed_count ?? 0);
+      return {
+        reply: `Here is your browser debrief: ${doneCount} task(s) completed, ${openTasks.length} still open, and ${this.state.episodes.length} episodic notes recorded.`,
+        awaitingApproval: false,
+      };
+    }
+
+    // Check projects
+    if (/check\s+projects|list\s+projects|my\s+projects/i.test(lower)) {
+      const projects = this.state.entities.filter((e) => e.entity_type === 'project');
+      emitted.push(
+        this.pushEvent('tool_completed', {
+          tool_name: 'list_projects',
+          module: 'browser.knowledge',
+          tier: 1,
+          ok: true,
+          arguments: {},
+          summary: `Found ${projects.length} project(s).`,
+          result: projects,
+        })
+      );
+      return {
+        reply:
+          projects.length > 0
+            ? `You currently have ${projects.length} tracked project(s): ${projects.map((p) => p.name).join(', ')}.`
+            : `No projects mapped yet. Say "Register project <name>" to add one.`,
+        awaitingApproval: false,
+      };
+    }
+
+    // Default helpful conversational response when no Gemini API key is set yet
+    this.addEpisode(`User said: ${clean}`, 'conversation');
+    return {
+      reply: `I'm online in Browser OS standalone mode. Right now I handle local commands like "Start onboarding", "Register project <name>", "Add task <item>", "Morning briefing", and Tier 3 confirmation gates directly in your browser. Open the Settings button in the top bar to paste a Gemini API key (stored locally in your browser) for full conversational AI, or paste your Render URL to link the full Python backend.`,
+      awaitingApproval: false,
+    };
+  }
+
+  public async handleCommand(
+    text: string,
+    options: { imageBase64?: string; preferDeepReasoning?: boolean } | undefined,
+    config: ConnectionConfig
+  ): Promise<CommandTurnOutput> {
+    const clean = text.trim();
+    const emitted: HudEvent[] = [];
+
+    // Voice/text confirmation shortcut when Tier 3 approval is pending
+    if (this.state.pendingApprovals.length > 0) {
+      const latest = this.state.pendingApprovals[0];
+      if (CONFIRM_RE.test(clean)) {
+        return this.resolveApproval(latest.approval_id, true, 'voice/hud', config);
+      }
+      if (DENY_RE.test(clean)) {
+        return this.resolveApproval(latest.approval_id, false, 'voice/hud', config);
+      }
+    }
+
+    emitted.push(
+      this.pushEvent('transcript', {
+        role: 'user',
+        content: clean || '[Attached Vision Frame]',
+      })
+    );
+
+    let reply = '';
+    let awaitingApproval = false;
+
+    if (config.geminiApiKey.trim()) {
+      try {
+        const res = await this.runGeminiBrowserTurn(
+          clean,
+          options?.imageBase64,
+          Boolean(options?.preferDeepReasoning),
+          config,
+          emitted
+        );
+        reply = res.reply;
+        awaitingApproval = res.awaitingApproval;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Unknown Gemini API error';
+        emitted.push(
+          this.pushEvent('tool_blocked', {
+            tool_name: 'gemini_browser_api',
+            module: 'browser.live_session',
+            tier: 1,
+            ok: false,
+            arguments: { model: options?.preferDeepReasoning ? config.reasoningModel : config.liveModel },
+            reason: msg,
+          })
+        );
+        reply = `I couldn't reach Gemini with your saved browser API key (${msg}). Double-check the key in Settings, or clear it to use local command mode.`;
+      }
+    } else {
+      const res = this.runLocalFallbackTurn(clean, emitted);
+      reply = res.reply;
+      awaitingApproval = res.awaitingApproval;
+    }
+
+    emitted.push(
+      this.pushEvent('transcript', {
+        role: 'assistant',
+        content: reply,
+      })
+    );
+
+    persistState(this.state);
+    return {
+      emittedEvents: emitted,
+      spokenText: reply,
+      assistantState:
+        awaitingApproval || this.state.pendingApprovals.length > 0
+          ? 'awaiting_approval'
+          : 'standby',
+      snapshot: this.getSnapshot(config),
+    };
+  }
+}
