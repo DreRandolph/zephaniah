@@ -11,7 +11,12 @@ import type {
   TaskItem,
   ToolSpecManifest,
 } from '../types';
-import type { ConnectionConfig } from './connectionConfig';
+import {
+  type ConnectionConfig,
+  getDisplayLiveModel,
+  getDisplayReasoningModel,
+} from './connectionConfig';
+import { buildCandidateModels, isModelAccessError } from './geminiModels';
 
 const STATE_KEY = 'zephaniah_browser_state_v1';
 const MAX_STORED_EVENTS = 120;
@@ -221,6 +226,7 @@ export interface CommandTurnOutput {
   spokenText?: string;
   assistantState: AssistantState;
   snapshot: BrowserSnapshot;
+  resolvedModel?: { slot: 'live' | 'reasoning'; model: string };
 }
 
 export class BrowserZephaniahEngine {
@@ -267,8 +273,8 @@ export class BrowserZephaniahEngine {
   public getSnapshot(config: ConnectionConfig | null): BrowserSnapshot {
     const counts = countEntities(this.state.entities);
     const hasKey = Boolean(config?.geminiApiKey.trim());
-    const liveModel = config?.liveModel || 'gemini-2.5-flash';
-    const reasoningModel = config?.reasoningModel || 'gemini-2.5-pro';
+    const liveModel = config ? getDisplayLiveModel(config) : 'Auto · Best Gemini 4';
+    const reasoningModel = config ? getDisplayReasoningModel(config) : 'Auto · Best Gemini 4';
     const assistantState: AssistantState =
       this.state.pendingApprovals.length > 0 ? 'awaiting_approval' : 'standby';
 
@@ -792,9 +798,12 @@ export class BrowserZephaniahEngine {
     preferDeepReasoning: boolean,
     config: ConnectionConfig,
     emitted: HudEvent[]
-  ): Promise<{ reply: string; awaitingApproval: boolean }> {
-    const model = preferDeepReasoning ? config.reasoningModel : config.liveModel;
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+  ): Promise<{ reply: string; awaitingApproval: boolean; modelUsed: string }> {
+    const candidates = buildCandidateModels(
+      preferDeepReasoning ? config.reasoningModel : config.liveModel,
+      preferDeepReasoning ? config.resolvedReasoningModel : config.resolvedLiveModel,
+      preferDeepReasoning
+    );
 
     // Build short recent conversation history from prior transcript events (excluding the current turn already pushed)
     const priorTranscripts = this.state.events
@@ -915,7 +924,33 @@ export class BrowserZephaniahEngine {
       },
     ];
 
-    const callApi = async (turnContents: typeof contents) => {
+    type GeminiPart = {
+      text?: string;
+      thought?: boolean;
+      thoughtSignature?: string;
+      functionCall?: { name: string; args?: Record<string, unknown> };
+    };
+
+    type GeminiResponse = {
+      candidates?: Array<{
+        content?: {
+          parts?: GeminiPart[];
+        };
+      }>;
+    };
+
+    const extractVisibleText = (parts: GeminiPart[]): string =>
+      parts
+        .filter((p) => !p.thought && typeof p.text === 'string')
+        .map((p) => p.text ?? '')
+        .join('')
+        .trim();
+
+    const callApiForModel = async (
+      modelId: string,
+      turnContents: typeof contents
+    ): Promise<{ ok: true; data: GeminiResponse } | { ok: false; status: number; errText: string }> => {
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelId)}:generateContent`;
       const res = await fetch(endpoint, {
         method: 'POST',
         headers: {
@@ -935,23 +970,34 @@ export class BrowserZephaniahEngine {
         }),
       });
       if (!res.ok) {
-        const errBody = await res.text().catch(() => '');
-        throw new Error(`Gemini API HTTP ${res.status}: ${errBody.slice(0, 180) || res.statusText}`);
+        const errText = await res.text().catch(() => res.statusText);
+        return { ok: false, status: res.status, errText };
       }
-      return (await res.json()) as {
-        candidates?: Array<{
-          content?: {
-            parts?: Array<{
-              text?: string;
-              functionCall?: { name: string; args?: Record<string, unknown> };
-            }>;
-          };
-        }>;
-      };
+      return { ok: true, data: (await res.json()) as GeminiResponse };
     };
 
-    const first = await callApi(contents);
-    const parts = first.candidates?.[0]?.content?.parts ?? [];
+    let activeModel = candidates[0] || 'gemini-4-hydrogen';
+    let firstData: GeminiResponse | null = null;
+    let lastErr = '';
+
+    for (const candidate of candidates) {
+      const attempt = await callApiForModel(candidate, contents);
+      if (attempt.ok) {
+        activeModel = candidate;
+        firstData = attempt.data;
+        break;
+      }
+      lastErr = `Gemini API HTTP ${attempt.status} (${candidate}): ${attempt.errText.slice(0, 180)}`;
+      if (!isModelAccessError(attempt.status, attempt.errText)) {
+        throw new Error(lastErr);
+      }
+    }
+
+    if (!firstData) {
+      throw new Error(lastErr || 'No accessible Gemini model responded.');
+    }
+
+    const parts = firstData.candidates?.[0]?.content?.parts ?? [];
     const fnCalls = parts.filter((p) => p.functionCall);
     let awaitingApproval = false;
 
@@ -969,29 +1015,33 @@ export class BrowserZephaniahEngine {
         });
       }
 
+      // Preserve raw model parts untouched so Gemini 4 thoughtSignature validation passes cleanly
       const secondContents = [
         ...contents,
         { role: 'model', parts: parts as Array<Record<string, unknown>> },
         { role: 'user', parts: responseParts },
       ];
-      const second = await callApi(secondContents);
-      const replyText = (second.candidates?.[0]?.content?.parts ?? [])
-        .map((p) => p.text ?? '')
-        .join('')
-        .trim();
+      const secondAttempt = await callApiForModel(activeModel, secondContents);
+      if (!secondAttempt.ok) {
+        throw new Error(
+          `Gemini API HTTP ${secondAttempt.status} (${activeModel}): ${secondAttempt.errText.slice(0, 180)}`
+        );
+      }
+      const replyText = extractVisibleText(
+        secondAttempt.data.candidates?.[0]?.content?.parts ?? []
+      );
       return {
         reply: replyText || 'Done — your local memory and HUD have been updated.',
         awaitingApproval,
+        modelUsed: activeModel,
       };
     }
 
-    const replyText = parts
-      .map((p) => p.text ?? '')
-      .join('')
-      .trim();
+    const replyText = extractVisibleText(parts);
     return {
       reply: replyText || 'I heard you, though Gemini returned an empty response. Try phrasing that again.',
       awaitingApproval,
+      modelUsed: activeModel,
     };
   }
 
@@ -1177,18 +1227,24 @@ export class BrowserZephaniahEngine {
 
     let reply = '';
     let awaitingApproval = false;
+    let resolvedModel: { slot: 'live' | 'reasoning'; model: string } | undefined;
 
     if (config.geminiApiKey.trim()) {
+      const useReasoning = Boolean(options?.preferDeepReasoning);
       try {
         const res = await this.runGeminiBrowserTurn(
           clean,
           options?.imageBase64,
-          Boolean(options?.preferDeepReasoning),
+          useReasoning,
           config,
           emitted
         );
         reply = res.reply;
         awaitingApproval = res.awaitingApproval;
+        resolvedModel = {
+          slot: useReasoning ? 'reasoning' : 'live',
+          model: res.modelUsed,
+        };
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Unknown Gemini API error';
         emitted.push(
@@ -1197,11 +1253,15 @@ export class BrowserZephaniahEngine {
             module: 'browser.live_session',
             tier: 1,
             ok: false,
-            arguments: { model: options?.preferDeepReasoning ? config.reasoningModel : config.liveModel },
+            arguments: {
+              model: useReasoning
+                ? getDisplayReasoningModel(config)
+                : getDisplayLiveModel(config),
+            },
             reason: msg,
           })
         );
-        reply = `I couldn't reach Gemini with your saved browser API key (${msg}). Double-check the key in Settings, or clear it to use local command mode.`;
+        reply = `I couldn't reach Gemini with your saved browser API key (${msg}). Double-check the key in Settings, or click "Detect Best" to verify your accessible models.`;
       }
     } else {
       const res = this.runLocalFallbackTurn(clean, emitted);
@@ -1217,6 +1277,15 @@ export class BrowserZephaniahEngine {
     );
 
     persistState(this.state);
+    const snapshotConfig = resolvedModel
+      ? {
+          ...config,
+          ...(resolvedModel.slot === 'reasoning'
+            ? { resolvedReasoningModel: resolvedModel.model }
+            : { resolvedLiveModel: resolvedModel.model }),
+        }
+      : config;
+
     return {
       emittedEvents: emitted,
       spokenText: reply,
@@ -1224,7 +1293,8 @@ export class BrowserZephaniahEngine {
         awaitingApproval || this.state.pendingApprovals.length > 0
           ? 'awaiting_approval'
           : 'standby',
-      snapshot: this.getSnapshot(config),
+      snapshot: this.getSnapshot(snapshotConfig),
+      resolvedModel,
     };
   }
 }

@@ -185,7 +185,7 @@ export const CommandBar: React.FC<CommandBarProps> = ({
             id="cmd-deep-reasoning-toggle"
             type="button"
             onClick={() => setDeepReasoning((v) => !v)}
-            title="Escalate query to Gemini 2.5 Pro deep reasoning"
+            title="Escalate query to your strongest accessible Gemini reasoning model (e.g. Gemini 4 Carbon)"
             className={`mr-1 flex h-8 items-center gap-1 rounded-md px-2 font-mono-tech text-[10px] transition-colors ${
               deepReasoning
                 ? 'bg-[#5fa6a2]/18 text-[#5fa6a2]'

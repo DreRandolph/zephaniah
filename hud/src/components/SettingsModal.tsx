@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   CheckCircle2,
   Cpu,
@@ -8,6 +8,7 @@ import {
   KeyRound,
   Loader2,
   Server,
+  Sparkles,
   Trash2,
   X,
   XCircle,
@@ -19,6 +20,12 @@ import {
   type RuntimePreference,
   testBackendConnection,
 } from '../lib/connectionConfig';
+import {
+  AUTO_MODEL_VALUE,
+  discoverBestGeminiModels,
+  KNOWN_GEMINI_MODELS,
+  type ModelDiscoveryResult,
+} from '../lib/geminiModels';
 
 interface SettingsModalProps {
   open: boolean;
@@ -48,7 +55,13 @@ const SettingsModalInner: React.FC<SettingsModalProps> = ({
   const [geminiApiKey, setGeminiApiKey] = useState(config.geminiApiKey);
   const [liveModel, setLiveModel] = useState(config.liveModel);
   const [reasoningModel, setReasoningModel] = useState(config.reasoningModel);
+  const [resolvedLiveModel, setResolvedLiveModel] = useState(config.resolvedLiveModel);
+  const [resolvedReasoningModel, setResolvedReasoningModel] = useState(config.resolvedReasoningModel);
+  const [discoveredModels, setDiscoveredModels] = useState<string[]>(config.discoveredModels);
   const [showKey, setShowKey] = useState(false);
+  const [detecting, setDetecting] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [discovery, setDiscovery] = useState<ModelDiscoveryResult | null>(null);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<ConnectionTestResult | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
@@ -61,6 +74,47 @@ const SettingsModalInner: React.FC<SettingsModalProps> = ({
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose]);
 
+  const modelOptions = useMemo(() => {
+    const knownMap = new Map(KNOWN_GEMINI_MODELS.map((m) => [m.id, m]));
+    const orderedIds = Array.from(
+      new Set([
+        ...discoveredModels,
+        ...KNOWN_GEMINI_MODELS.map((m) => m.id),
+        ...(liveModel && liveModel !== AUTO_MODEL_VALUE ? [liveModel] : []),
+        ...(reasoningModel && reasoningModel !== AUTO_MODEL_VALUE ? [reasoningModel] : []),
+      ])
+    );
+
+    return orderedIds.map((id) => {
+      const known = knownMap.get(id);
+      const isDiscovered = discoveredModels.includes(id);
+      const label = known
+        ? `${known.label} (${id}) — ${known.tierNote}`
+        : `${id}${isDiscovered ? ' · Detected on your key' : ''}`;
+      return { id, label };
+    });
+  }, [discoveredModels, liveModel, reasoningModel]);
+
+  const handleDetectModels = async (): Promise<ModelDiscoveryResult | null> => {
+    if (!geminiApiKey.trim()) return null;
+    setDetecting(true);
+    setDiscovery(null);
+    try {
+      const res = await discoverBestGeminiModels(geminiApiKey);
+      setDiscovery(res);
+      if (res.ok) {
+        setResolvedLiveModel(res.bestLiveModel);
+        setResolvedReasoningModel(res.bestReasoningModel);
+        setDiscoveredModels(
+          Array.from(new Set([...res.verifiedModels, ...res.listedModels]))
+        );
+      }
+      return res;
+    } finally {
+      setDetecting(false);
+    }
+  };
+
   const handleTest = async () => {
     setTesting(true);
     setTestResult(null);
@@ -72,14 +126,40 @@ const SettingsModalInner: React.FC<SettingsModalProps> = ({
     }
   };
 
-  const handleSave = (e: React.FormEvent) => {
+  const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    const trimmedKey = geminiApiKey.trim();
+    const keyChanged = trimmedKey !== config.geminiApiKey.trim();
+    let nextResolvedLive = keyChanged ? '' : resolvedLiveModel;
+    let nextResolvedReasoning = keyChanged ? '' : resolvedReasoningModel;
+    let nextDiscovered = keyChanged ? [] : discoveredModels;
+
+    // Auto-probe best accessible Gemini model when saving a fresh key in Auto mode
+    if (trimmedKey && (keyChanged || !nextResolvedLive) && !discovery?.ok) {
+      setSaving(true);
+      try {
+        const probed = await discoverBestGeminiModels(trimmedKey);
+        if (probed.ok) {
+          nextResolvedLive = probed.bestLiveModel;
+          nextResolvedReasoning = probed.bestReasoningModel;
+          nextDiscovered = Array.from(
+            new Set([...probed.verifiedModels, ...probed.listedModels])
+          );
+        }
+      } finally {
+        setSaving(false);
+      }
+    }
+
     onSave({
       mode,
       backendUrl,
-      geminiApiKey,
+      geminiApiKey: trimmedKey,
       liveModel,
       reasoningModel,
+      resolvedLiveModel: nextResolvedLive,
+      resolvedReasoningModel: nextResolvedReasoning,
+      discoveredModels: nextDiscovered,
     });
     onClose();
   };
@@ -115,7 +195,7 @@ const SettingsModalInner: React.FC<SettingsModalProps> = ({
               <span className={connected ? 'text-[#5fa6a2]' : 'text-[#d96b52]'}>
                 {effectiveMode === 'browser'
                   ? config.geminiApiKey
-                    ? 'Browser OS · Gemini Live API'
+                    ? `Browser OS · ${config.resolvedLiveModel || config.liveModel}`
                     : 'Browser OS · Standalone Local'
                   : connected
                     ? 'Backend Synced'
@@ -133,7 +213,7 @@ const SettingsModalInner: React.FC<SettingsModalProps> = ({
           </button>
         </div>
 
-        <form onSubmit={handleSave} className="max-h-[80vh] overflow-y-auto p-5 space-y-5">
+        <form onSubmit={(e) => void handleSave(e)} className="max-h-[80vh] overflow-y-auto p-5 space-y-5">
           {/* Runtime Mode Selector */}
           <section>
             <label className="block font-mono-tech text-[10px] uppercase tracking-[0.14em] text-[#8e96a4] mb-2">
@@ -185,13 +265,13 @@ const SettingsModalInner: React.FC<SettingsModalProps> = ({
             </div>
           </section>
 
-          {/* Browser Standalone Gemini API Key */}
+          {/* Browser Standalone Gemini API Key & Auto-Best Model Detection */}
           <section className="rounded-lg bg-[#0d1014] border border-white/[0.07] p-3.5 space-y-3">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <KeyRound className="h-3.5 w-3.5 text-[#d8a657]" />
                 <span className="text-xs font-medium text-[#eceff3]">
-                  Gemini API Key (Browser OS Mode)
+                  Gemini API Key &amp; Best Accessible Model
                 </span>
               </div>
               <a
@@ -204,54 +284,118 @@ const SettingsModalInner: React.FC<SettingsModalProps> = ({
               </a>
             </div>
 
-            <div className="relative flex items-center">
-              <input
-                id="settings-gemini-key"
-                type={showKey ? 'text' : 'password'}
-                value={geminiApiKey}
-                onChange={(e) => setGeminiApiKey(e.target.value)}
-                placeholder="AIza… (stored locally in this browser only)"
-                autoComplete="off"
-                className="w-full rounded-md bg-[#141820] border border-white/[0.08] py-2 pl-3 pr-9 font-mono-tech text-xs text-[#eceff3] placeholder-[#616977] focus:border-[#d8a657]/50 focus:outline-none"
-              />
+            <div className="flex gap-2">
+              <div className="relative flex flex-1 items-center">
+                <input
+                  id="settings-gemini-key"
+                  type={showKey ? 'text' : 'password'}
+                  value={geminiApiKey}
+                  onChange={(e) => {
+                    setGeminiApiKey(e.target.value);
+                    setDiscovery(null);
+                  }}
+                  placeholder="AIza… (stored locally in this browser only)"
+                  autoComplete="off"
+                  className="w-full rounded-md bg-[#141820] border border-white/[0.08] py-2 pl-3 pr-9 font-mono-tech text-xs text-[#eceff3] placeholder-[#616977] focus:border-[#d8a657]/50 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowKey((v) => !v)}
+                  aria-label={showKey ? 'Hide API key' : 'Show API key'}
+                  className="absolute right-2.5 text-[#8e96a4] hover:text-[#eceff3]"
+                >
+                  {showKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                </button>
+              </div>
               <button
+                id="settings-detect-models-btn"
                 type="button"
-                onClick={() => setShowKey((v) => !v)}
-                aria-label={showKey ? 'Hide API key' : 'Show API key'}
-                className="absolute right-2.5 text-[#8e96a4] hover:text-[#eceff3]"
+                onClick={() => void handleDetectModels()}
+                disabled={detecting || !geminiApiKey.trim()}
+                title="Query the Gemini API with your key and automatically select the strongest model you have access to"
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-md bg-[#161c25] border border-[#d8a657]/35 px-3 py-2 font-mono-tech text-[11px] text-[#e5b86c] hover:bg-[#d8a657]/15 transition-colors disabled:opacity-40"
               >
-                {showKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                {detecting ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="h-3.5 w-3.5" />
+                )}
+                Detect Best
               </button>
             </div>
 
-            <div className="grid grid-cols-2 gap-2">
+            {discovery && (
+              <div
+                className={`flex items-start gap-2 rounded-md border px-2.5 py-2 text-xs ${
+                  discovery.ok
+                    ? 'bg-[#5fa6a2]/10 border-[#5fa6a2]/35 text-[#a7dbd8]'
+                    : 'bg-[#d96b52]/10 border-[#d96b52]/35 text-[#f0b4a6]'
+                }`}
+              >
+                {discovery.ok ? (
+                  <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#5fa6a2]" />
+                ) : (
+                  <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#d96b52]" />
+                )}
+                <div className="min-w-0">
+                  {discovery.ok ? (
+                    <span>{discovery.tierSummary}</span>
+                  ) : (
+                    <span>{discovery.error || discovery.tierSummary}</span>
+                  )}
+                </div>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <div>
-                <label className="block font-mono-tech text-[10px] text-[#616977] mb-1">
-                  Default Model
+                <label className="block font-mono-tech text-[10px] text-[#8e96a4] mb-1">
+                  Primary Chat Model
                 </label>
-                <input
-                  type="text"
+                <select
+                  id="settings-live-model"
                   value={liveModel}
                   onChange={(e) => setLiveModel(e.target.value)}
                   className="w-full rounded-md bg-[#141820] border border-white/[0.08] px-2.5 py-1.5 font-mono-tech text-[11px] text-[#cfd5de] focus:border-[#d8a657]/50 focus:outline-none"
-                />
+                >
+                  <option value={AUTO_MODEL_VALUE}>
+                    Auto — Best Accessible{resolvedLiveModel ? ` (${resolvedLiveModel})` : ''}
+                  </option>
+                  {modelOptions.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.label}
+                    </option>
+                  ))}
+                </select>
               </div>
               <div>
-                <label className="block font-mono-tech text-[10px] text-[#616977] mb-1">
-                  PRO Escalation Model
+                <label className="block font-mono-tech text-[10px] text-[#8e96a4] mb-1">
+                  PRO Deep Reasoning Model
                 </label>
-                <input
-                  type="text"
+                <select
+                  id="settings-reasoning-model"
                   value={reasoningModel}
                   onChange={(e) => setReasoningModel(e.target.value)}
                   className="w-full rounded-md bg-[#141820] border border-white/[0.08] px-2.5 py-1.5 font-mono-tech text-[11px] text-[#cfd5de] focus:border-[#d8a657]/50 focus:outline-none"
-                />
+                >
+                  <option value={AUTO_MODEL_VALUE}>
+                    Auto — Strongest{resolvedReasoningModel ? ` (${resolvedReasoningModel})` : ''}
+                  </option>
+                  {modelOptions.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.label}
+                    </option>
+                  ))}
+                </select>
               </div>
             </div>
 
             <p className="text-[11px] leading-relaxed text-[#7c8594]">
-              Saved only in this browser&apos;s <code className="font-mono-tech text-[#949da9]">localStorage</code>.
-              Sent directly to Google&apos;s Gemini API from your browser—never committed to GitHub.
+              <strong className="text-[#cfd5de]">Auto</strong> automatically picks{' '}
+              <code className="font-mono-tech text-[#949da9]">gemini-4-carbon</code> /{' '}
+              <code className="font-mono-tech text-[#949da9]">gemini-4-neon</code> on Paid API keys and{' '}
+              <code className="font-mono-tech text-[#949da9]">gemini-4-hydrogen</code> on Free API keys.
+              Keys stay exclusively in this browser&apos;s <code className="font-mono-tech text-[#949da9]">localStorage</code>.
             </p>
           </section>
 
@@ -303,7 +447,7 @@ const SettingsModalInner: React.FC<SettingsModalProps> = ({
                     <span>
                       Connected ({testResult.latencyMs}ms) ·{' '}
                       {testResult.health?.tools_registered ?? 0} tools ·{' '}
-                      {testResult.health?.live_session.mode}
+                      {testResult.health?.live_session.live_model}
                     </span>
                   ) : (
                     <span>{testResult.error}</span>
@@ -345,9 +489,11 @@ const SettingsModalInner: React.FC<SettingsModalProps> = ({
               <button
                 id="settings-save-btn"
                 type="submit"
-                className="rounded-md bg-[#d8a657] px-4 py-1.5 text-xs font-semibold text-[#0b0d10] hover:bg-[#e5b86c] transition-colors"
+                disabled={saving || detecting}
+                className="inline-flex items-center gap-1.5 rounded-md bg-[#d8a657] px-4 py-1.5 text-xs font-semibold text-[#0b0d10] hover:bg-[#e5b86c] transition-colors disabled:opacity-50"
               >
-                Save &amp; Apply
+                {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+                {saving ? 'Detecting Best Model…' : 'Save & Apply'}
               </button>
             </div>
           </div>

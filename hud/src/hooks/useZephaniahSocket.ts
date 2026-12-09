@@ -581,6 +581,21 @@ export function useZephaniahSocket() {
             options,
             connectionConfigRef.current
           );
+          if (out.resolvedModel) {
+            const cur = connectionConfigRef.current;
+            const field =
+              out.resolvedModel.slot === 'reasoning'
+                ? 'resolvedReasoningModel'
+                : 'resolvedLiveModel';
+            if (cur[field] !== out.resolvedModel.model) {
+              const updated = saveConnectionConfig({
+                ...cur,
+                [field]: out.resolvedModel.model,
+              });
+              connectionConfigRef.current = updated;
+              setConnectionConfig(updated);
+            }
+          }
           applyBrowserSnapshot(out.snapshot);
           if (out.spokenText && !userMutedRef.current) {
             speakFullText(out.spokenText, { openFollowUpAfter: micActiveRef.current });

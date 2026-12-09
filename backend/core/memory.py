@@ -101,19 +101,24 @@ class EmbeddingEngine:
 
     def embed(self, text: str) -> Tuple[np.ndarray, str]:
         if self._genai_client is not None:
-            try:
-                response = self._genai_client.models.embed_content(
-                    model=self._settings.embedding_model,
-                    contents=text,
-                )
-                values = response.embeddings[0].values
-                arr = np.asarray(values, dtype=np.float32)
-                norm = float(np.linalg.norm(arr))
-                if norm > 0:
-                    arr /= norm
-                return arr, self._settings.embedding_model
-            except Exception as exc:
-                logger.debug("Falling back to local embedder: %s", exc)
+            candidates = [self._settings.embedding_model]
+            for fallback in ("gemini-embedding-2", "gemini-embedding-001"):
+                if fallback not in candidates:
+                    candidates.append(fallback)
+            for model_name in candidates:
+                try:
+                    response = self._genai_client.models.embed_content(
+                        model=model_name,
+                        contents=text,
+                    )
+                    values = response.embeddings[0].values
+                    arr = np.asarray(values, dtype=np.float32)
+                    norm = float(np.linalg.norm(arr))
+                    if norm > 0:
+                        arr /= norm
+                    return arr, model_name
+                except Exception as exc:
+                    logger.debug("Embedding model %s unavailable (%s); trying fallback.", model_name, exc)
         return self._local.embed(text), "local-hash-256"
 
 

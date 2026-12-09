@@ -1,4 +1,5 @@
 import type { HealthResponse } from '../types';
+import { AUTO_MODEL_VALUE, isDeprecatedModel } from './geminiModels';
 
 export type RuntimePreference = 'auto' | 'browser' | 'backend';
 export type EffectiveRuntimeMode = 'browser' | 'backend';
@@ -9,6 +10,9 @@ export interface ConnectionConfig {
   geminiApiKey: string;
   liveModel: string;
   reasoningModel: string;
+  resolvedLiveModel: string;
+  resolvedReasoningModel: string;
+  discoveredModels: string[];
 }
 
 const STORAGE_KEY = 'zephaniah_connection_v1';
@@ -17,8 +21,11 @@ export const DEFAULT_CONNECTION_CONFIG: ConnectionConfig = {
   mode: 'auto',
   backendUrl: '',
   geminiApiKey: '',
-  liveModel: 'gemini-2.5-flash',
-  reasoningModel: 'gemini-2.5-pro',
+  liveModel: AUTO_MODEL_VALUE,
+  reasoningModel: AUTO_MODEL_VALUE,
+  resolvedLiveModel: '',
+  resolvedReasoningModel: '',
+  discoveredModels: [],
 };
 
 export function isStaticHost(): boolean {
@@ -42,6 +49,12 @@ export function normalizeBackendUrl(raw: string): string {
   return `https://${trimmed}`;
 }
 
+function migrateModelSetting(value: string | undefined): string {
+  const clean = (value ?? '').trim();
+  if (!clean || isDeprecatedModel(clean)) return AUTO_MODEL_VALUE;
+  return clean;
+}
+
 export function loadConnectionConfig(): ConnectionConfig {
   let saved: Partial<ConnectionConfig> = {};
   if (typeof window !== 'undefined') {
@@ -63,6 +76,15 @@ export function loadConnectionConfig(): ConnectionConfig {
       ...DEFAULT_CONNECTION_CONFIG,
       ...saved,
       backendUrl: normalizeBackendUrl(saved.backendUrl ?? envBackend),
+      liveModel: migrateModelSetting(saved.liveModel),
+      reasoningModel: migrateModelSetting(saved.reasoningModel),
+      resolvedLiveModel: isDeprecatedModel(saved.resolvedLiveModel ?? '')
+        ? ''
+        : (saved.resolvedLiveModel ?? '').trim(),
+      resolvedReasoningModel: isDeprecatedModel(saved.resolvedReasoningModel ?? '')
+        ? ''
+        : (saved.resolvedReasoningModel ?? '').trim(),
+      discoveredModels: Array.isArray(saved.discoveredModels) ? saved.discoveredModels : [],
     };
 
     // Allow quick deep-linking via ?backend=https://zephaniah-ai-os.onrender.com
@@ -96,8 +118,19 @@ export function saveConnectionConfig(config: ConnectionConfig): ConnectionConfig
     mode: config.mode,
     backendUrl: normalizeBackendUrl(config.backendUrl),
     geminiApiKey: config.geminiApiKey.trim(),
-    liveModel: config.liveModel.trim() || DEFAULT_CONNECTION_CONFIG.liveModel,
-    reasoningModel: config.reasoningModel.trim() || DEFAULT_CONNECTION_CONFIG.reasoningModel,
+    liveModel: migrateModelSetting(config.liveModel),
+    reasoningModel: migrateModelSetting(config.reasoningModel),
+    resolvedLiveModel: config.geminiApiKey.trim()
+      ? (config.resolvedLiveModel || '').trim()
+      : '',
+    resolvedReasoningModel: config.geminiApiKey.trim()
+      ? (config.resolvedReasoningModel || '').trim()
+      : '',
+    discoveredModels: config.geminiApiKey.trim()
+      ? Array.isArray(config.discoveredModels)
+        ? config.discoveredModels
+        : []
+      : [],
   };
   if (typeof window !== 'undefined') {
     try {
@@ -115,6 +148,20 @@ export function resolveEffectiveMode(config: ConnectionConfig): EffectiveRuntime
   if (config.backendUrl.trim()) return 'backend';
   if (isStaticHost()) return 'browser';
   return 'backend';
+}
+
+export function getDisplayLiveModel(config: ConnectionConfig): string {
+  if (config.liveModel && config.liveModel !== AUTO_MODEL_VALUE) {
+    return config.liveModel;
+  }
+  return config.resolvedLiveModel || 'Auto · Best Gemini 4';
+}
+
+export function getDisplayReasoningModel(config: ConnectionConfig): string {
+  if (config.reasoningModel && config.reasoningModel !== AUTO_MODEL_VALUE) {
+    return config.reasoningModel;
+  }
+  return config.resolvedReasoningModel || 'Auto · Best Gemini 4';
 }
 
 export function buildApiUrl(backendUrl: string, path: string): string {

@@ -1,8 +1,9 @@
 """Gemini Multimodal Live API Session & Adaptive Reasoning Orchestrator.
 
 Coordinates:
-  - Primary Voice & Vision Loop via Google GenAI SDK (`gemini-2.5-flash` Live API)
-  - Deep Reasoning / Code Review / Planning escalation via `gemini-2.5-pro`
+  - Primary Voice & Vision Loop via Google GenAI SDK (`gemini-4-live` Multimodal Live API)
+  - Adaptive Gemini 4 chat & deep reasoning auto-selecting the strongest accessible model
+    (`gemini-4-carbon` / `gemini-4-neon` on Paid tier, `gemini-4-hydrogen` on Free tier)
   - Strict Tool-Call Routing through `core/router.py` (3-Tier Guardrails)
   - Real-time Barge-In interruption & voice confirmation for Tier 3 gates
   - Zero-Key Local Fallback Orchestrator so Zephaniah runs and executes all
@@ -16,7 +17,7 @@ import base64
 import io
 import logging
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from PIL import Image
 
@@ -41,6 +42,68 @@ DEEP_REASONING_HINTS = (
     "strategy",
 )
 
+PRIMARY_MODEL_LADDER: Tuple[str, ...] = (
+    "gemini-4-neon",
+    "gemini-4-carbon",
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+)
+REASONING_MODEL_LADDER: Tuple[str, ...] = (
+    "gemini-4-carbon",
+    "gemini-4-neon",
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.1-pro-preview",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+)
+LIVE_AUDIO_MODEL_LADDER: Tuple[str, ...] = (
+    "gemini-4-live",
+    "gemini-3.8-live",
+    "gemini-2.5-flash-native-audio-preview-12-2025",
+)
+DEPRECATED_MODELS = {
+    "gemini-2.5-flash",
+    "gemini-2.5-pro",
+    "gemini-4-argon",
+    "gemini-3.5-flash",
+    "gemini-2.0-flash",
+    "gemini-1.5-pro",
+    "gemini-1.5-flash",
+}
+
+
+def _strip_model_prefix(name: str) -> str:
+    cleaned = (name or "").strip()
+    if cleaned.startswith("models/"):
+        return cleaned[len("models/") :]
+    return cleaned
+
+
+def _is_model_access_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(
+        token in msg
+        for token in (
+            "403",
+            "404",
+            "not found",
+            "deprecated",
+            "retired",
+            "free tier",
+            "paid tier",
+            "paid api",
+            "limit: 0",
+            "permission_denied",
+            "permission denied",
+            "not supported for generatecontent",
+            "resource_exhausted",
+            "429",
+        )
+    )
+
 
 class LiveSessionOrchestrator:
     """Manages Gemini Live API voice/vision streaming and text/tool reasoning turns."""
@@ -61,7 +124,38 @@ class LiveSessionOrchestrator:
         self._live_active: bool = False
         self._live_input_queue: asyncio.Queue[Dict[str, Any]] = asyncio.Queue()
         self._cancel_speech_event = asyncio.Event()
+        self._listed_models: List[str] = []
+        self._resolved_live_model: str = self._initial_model(settings.live_model, PRIMARY_MODEL_LADDER)
+        self._resolved_reasoning_model: str = self._initial_model(
+            settings.reasoning_model, REASONING_MODEL_LADDER
+        )
+        self._resolved_live_audio_model: str = self._initial_model(
+            settings.live_audio_model, LIVE_AUDIO_MODEL_LADDER
+        )
         self._init_genai()
+
+    @staticmethod
+    def _initial_model(configured: str, ladder: Tuple[str, ...]) -> str:
+        clean = _strip_model_prefix(configured)
+        if not clean or clean.lower() == "auto" or clean.lower() in DEPRECATED_MODELS:
+            return ladder[0]
+        return clean
+
+    def _candidate_models(self, use_pro: bool) -> List[str]:
+        ladder = REASONING_MODEL_LADDER if use_pro else PRIMARY_MODEL_LADDER
+        configured = _strip_model_prefix(
+            self.settings.reasoning_model if use_pro else self.settings.live_model
+        )
+        resolved = self._resolved_reasoning_model if use_pro else self._resolved_live_model
+
+        ordered: List[str] = []
+        for m in (configured, resolved, *ladder):
+            clean = _strip_model_prefix(m)
+            if not clean or clean.lower() == "auto" or clean.lower() in DEPRECATED_MODELS:
+                continue
+            if clean not in ordered:
+                ordered.append(clean)
+        return ordered
 
     def _init_genai(self) -> None:
         if not self.settings.gemini_api_key:
@@ -71,14 +165,49 @@ class LiveSessionOrchestrator:
             from google import genai  # type: ignore
 
             self._genai_client = genai.Client(api_key=self.settings.gemini_api_key)
+            self._discover_available_models()
             logger.info(
-                "Google GenAI client ready (live=%s, reasoning=%s).",
-                self.settings.live_model,
-                self.settings.reasoning_model,
+                "Google GenAI client ready (chat=%s, reasoning=%s, live_audio=%s).",
+                self._resolved_live_model,
+                self._resolved_reasoning_model,
+                self._resolved_live_audio_model,
             )
         except Exception as exc:
             logger.warning("Failed to initialize google-genai client: %s", exc)
             self._genai_client = None
+
+    def _discover_available_models(self) -> None:
+        """Query the Gemini API model list to align defaults with models exposed to this API key."""
+        if self._genai_client is None:
+            return
+        try:
+            listed: List[str] = []
+            for item in self._genai_client.models.list():
+                name = _strip_model_prefix(getattr(item, "name", "") or "")
+                if name.startswith("gemini-"):
+                    listed.append(name)
+            self._listed_models = listed
+            if not listed:
+                return
+            listed_set = set(listed)
+
+            if self.settings.live_model.strip().lower() in ("", "auto") or self.settings.live_model.strip().lower() in DEPRECATED_MODELS:
+                for cand in PRIMARY_MODEL_LADDER:
+                    if cand in listed_set:
+                        self._resolved_live_model = cand
+                        break
+            if self.settings.reasoning_model.strip().lower() in ("", "auto") or self.settings.reasoning_model.strip().lower() in DEPRECATED_MODELS:
+                for cand in REASONING_MODEL_LADDER:
+                    if cand in listed_set:
+                        self._resolved_reasoning_model = cand
+                        break
+            if self.settings.live_audio_model.strip().lower() in ("", "auto") or self.settings.live_audio_model.strip().lower() in DEPRECATED_MODELS:
+                for cand in LIVE_AUDIO_MODEL_LADDER:
+                    if cand in listed_set:
+                        self._resolved_live_audio_model = cand
+                        break
+        except Exception as exc:
+            logger.debug("Skipping startup Gemini model discovery (%s); will resolve on first turn.", exc)
 
     @property
     def mode(self) -> str:
@@ -87,8 +216,9 @@ class LiveSessionOrchestrator:
     def status(self) -> Dict[str, Any]:
         return {
             "mode": self.mode,
-            "live_model": self.settings.live_model,
-            "reasoning_model": self.settings.reasoning_model,
+            "live_model": self._resolved_live_model,
+            "reasoning_model": self._resolved_reasoning_model,
+            "live_audio_model": self._resolved_live_audio_model,
             "voice_name": self.settings.voice_name,
             "live_stream_active": self._live_active,
             "assistant_state": self.memory.working.assistant_state,
@@ -167,9 +297,12 @@ class LiveSessionOrchestrator:
 
         try:
             async with self._genai_client.aio.live.connect(
-                model=self.settings.live_model, config=config
+                model=self._resolved_live_audio_model, config=config
             ) as session:
-                await self.events.emit("live_status", {"connected": True, "model": self.settings.live_model})
+                await self.events.emit(
+                    "live_status",
+                    {"connected": True, "model": self._resolved_live_audio_model},
+                )
 
                 async def sender() -> None:
                     while self._live_active:
@@ -271,7 +404,7 @@ class LiveSessionOrchestrator:
         self.memory.working.assistant_state = "reasoning"
         await self.events.emit("state_change", {"state": "reasoning"})
 
-        # 2. Decide model tier (gemini-2.5-pro for deep reasoning / planning / code review)
+        # 2. Decide model tier (strongest accessible reasoning model for planning / code review / PRO)
         use_pro = prefer_deep_reasoning or any(h in lowered for h in DEEP_REASONING_HINTS)
 
         if self._genai_client is not None:
@@ -294,7 +427,7 @@ class LiveSessionOrchestrator:
     ) -> Dict[str, Any]:
         from google.genai import types  # type: ignore
 
-        model_name = self.settings.reasoning_model if use_pro else self.settings.live_model
+        candidates = self._candidate_models(use_pro)
         contents: List[Any] = []
         # Include recent working context turns for fluid multi-turn conversation
         for turn in list(self.memory.working.recent_turns)[-16:-1]:
@@ -319,29 +452,64 @@ class LiveSessionOrchestrator:
                 recall_block = f"\n\n## Relevant Past Conversation & Memory\n{recall_lines}"
 
         tool_decls = self.router.to_gemini_tool_declarations()
+        # Omit deprecated sampling params (temperature/top_p/top_k) for Gemini 4 compatibility
         config = types.GenerateContentConfig(
             system_instruction=self.build_system_instruction() + recall_block,
             tools=[types.Tool(function_declarations=tool_decls)],
-            temperature=0.7,
         )
 
         executed_calls: List[Dict[str, Any]] = []
         final_text = ""
+        model_name = candidates[0] if candidates else "gemini-4-hydrogen"
+
+        async def _generate_with_fallback(first_hop: bool) -> Any:
+            nonlocal model_name
+            if not first_hop:
+                return await asyncio.to_thread(
+                    self._genai_client.models.generate_content,
+                    model=model_name,
+                    contents=contents,
+                    config=config,
+                )
+
+            last_exc: Optional[Exception] = None
+            for cand in candidates:
+                try:
+                    resp = await asyncio.to_thread(
+                        self._genai_client.models.generate_content,
+                        model=cand,
+                        contents=contents,
+                        config=config,
+                    )
+                    model_name = cand
+                    if use_pro:
+                        self._resolved_reasoning_model = cand
+                    else:
+                        self._resolved_live_model = cand
+                    return resp
+                except Exception as exc:
+                    last_exc = exc
+                    if _is_model_access_error(exc):
+                        logger.info(
+                            "Gemini model %s unavailable on current API key tier (%s); trying next best model.",
+                            cand,
+                            exc,
+                        )
+                        continue
+                    raise
+            if last_exc is not None:
+                raise last_exc
+            raise RuntimeError("No accessible Gemini model available.")
 
         # Allow up to 4 sequential function-calling hops
-        for _ in range(4):
-            response = await asyncio.to_thread(
-                self._genai_client.models.generate_content,
-                model=model_name,
-                contents=contents,
-                config=config,
-            )
+        for hop in range(4):
+            response = await _generate_with_fallback(first_hop=(hop == 0))
             fn_calls = getattr(response, "function_calls", None) or []
             if not fn_calls:
                 final_text = (response.text or "").strip()
                 break
 
-            # Append model tool-call turn and execute each tool via ToolRouter
+            # Append unmodified model turn (preserves Gemini 4 thought_signature parts)
             if response.candidates:
                 contents.append(response.candidates[0].content)
 

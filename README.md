@@ -8,7 +8,7 @@ Zephaniah is a proactive, multimodal personal AI operating system designed as an
 
 | Layer | Implementation | Location |
 |---|---|---|
-| **Primary Intelligence & Voice** | Google GenAI SDK (`google-genai`) — `gemini-2.5-flash` (Multimodal Live API audio/vision) + `gemini-2.5-pro` (deep reasoning) + offline local fallback orchestrator | `backend/core/live_session.py` |
+| **Primary Intelligence & Voice** | Google GenAI SDK (`google-genai`) — Auto-detects best accessible Gemini 4 model (`gemini-4-carbon` / `gemini-4-neon` on Paid tier, `gemini-4-hydrogen` on Free tier) + `gemini-4-live` Multimodal Live API + offline local fallback orchestrator | `backend/core/live_session.py` |
 | **Wake Word & Barge-In** | `openWakeWord` (`"Zephaniah"`), `PyAudio`, WebRTC VAD barge-in interruption + software HUD trigger | `backend/core/wake_word.py` |
 | **Three-Tier Memory** | Working Context (20-turn ring buffer / optional Redis), Episodic Vector Memory (embeddings + cosine recall), Semantic Knowledge Graph (entities & relations; SQLite default + Supabase `pgvector` / MongoDB adapters) | `backend/core/memory.py` |
 | **Three-Tier Guardrails** | Tier 1 (Autonomous Read), Tier 2 (Local Mutation + HUD Notification), Tier 3 (External / Destructive Gate requiring explicit voice or HUD approval) | `backend/core/router.py`, `backend/config/permissions.yaml` |

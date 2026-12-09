@@ -27,9 +27,10 @@ class ZephaniahSettings(BaseSettings):
 
     # Intelligence & Voice
     gemini_api_key: str = Field(default="", alias="GEMINI_API_KEY")
-    live_model: str = Field(default="gemini-2.5-flash", alias="ZEPHANIAH_LIVE_MODEL")
-    reasoning_model: str = Field(default="gemini-2.5-pro", alias="ZEPHANIAH_REASONING_MODEL")
-    embedding_model: str = Field(default="text-embedding-004", alias="ZEPHANIAH_EMBEDDING_MODEL")
+    live_model: str = Field(default="auto", alias="ZEPHANIAH_LIVE_MODEL")
+    reasoning_model: str = Field(default="auto", alias="ZEPHANIAH_REASONING_MODEL")
+    live_audio_model: str = Field(default="gemini-4-live", alias="ZEPHANIAH_LIVE_AUDIO_MODEL")
+    embedding_model: str = Field(default="gemini-embedding-2", alias="ZEPHANIAH_EMBEDDING_MODEL")
     voice_name: str = Field(default="Fenrir", alias="ZEPHANIAH_VOICE_NAME")
 
     # Server

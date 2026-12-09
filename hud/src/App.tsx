@@ -12,6 +12,7 @@ import { KnowledgePanel } from './components/KnowledgePanel';
 import { OrbVisualizer } from './components/OrbVisualizer';
 import { SettingsModal } from './components/SettingsModal';
 import { useZephaniahSocket } from './hooks/useZephaniahSocket';
+import { getDisplayLiveModel } from './lib/connectionConfig';
 
 export function App() {
   const {
@@ -73,7 +74,7 @@ export function App() {
   const modeLabel =
     effectiveMode === 'browser'
       ? connectionConfig.geminiApiKey
-        ? `Browser OS · Gemini (${connectionConfig.liveModel})`
+        ? `Browser OS · Gemini (${getDisplayLiveModel(connectionConfig)})`
         : 'Browser OS · Add Gemini Key or Render URL in Settings'
       : health?.live_session.mode === 'gemini_live'
         ? `Gemini Live (${health.live_session.live_model})`
