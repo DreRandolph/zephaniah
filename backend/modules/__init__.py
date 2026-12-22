@@ -41,13 +41,15 @@ def register_all_modules(
     memory: MemoryManager,
     router: ToolRouter,
     events: EventBus,
+    smart_lights: object = None,
 ) -> Dict[str, BaseModule]:
-    """Instantiate and register all six core modules into the ToolRouter."""
+    """Instantiate and register all core modules into the ToolRouter."""
     from backend.modules.daily_os import DailyOSModule
     from backend.modules.dev_studio import DevStudioModule
     from backend.modules.integrations import IntegrationsModule
     from backend.modules.onboarding import OnboardingModule
     from backend.modules.productivity import ProductivityModule
+    from backend.modules.smart_home import SmartHomeModule
     from backend.modules.system_control import SystemControlModule
 
     module_classes = [
@@ -64,5 +66,15 @@ def register_all_modules(
         mod = cls(settings=settings, memory=memory, events=events, router=router)
         router.register_many(mod.get_tools())
         instances[mod.module_name] = mod
+
+    smart_mod = SmartHomeModule(
+        settings=settings,
+        memory=memory,
+        events=events,
+        router=router,
+        smart_lights=smart_lights,  # type: ignore[arg-type]
+    )
+    router.register_many(smart_mod.get_tools())
+    instances[smart_mod.module_name] = smart_mod
 
     return instances

@@ -92,6 +92,39 @@ class ZephaniahSettings(BaseSettings):
     default_location: str = Field(default="San Francisco, US", alias="ZEPHANIAH_DEFAULT_LOCATION")
     webhook_secret: str = Field(default="", alias="ZEPHANIAH_WEBHOOK_SECRET")
 
+    # Smart Lighting & Google Home Integration
+    smart_lights_enabled: bool = Field(default=True, alias="ZEPHANIAH_SMART_LIGHTS_ENABLED")
+    smart_lights_provider: str = Field(default="simulator", alias="ZEPHANIAH_SMART_LIGHTS_PROVIDER")
+    smart_lights_room_name: str = Field(default="Kitchen", alias="ZEPHANIAH_SMART_LIGHTS_ROOM")
+    smart_lights_idle_timeout_seconds: int = Field(
+        default=30, alias="ZEPHANIAH_SMART_LIGHTS_IDLE_TIMEOUT_SECONDS"
+    )
+    google_home_mcp_url: str = Field(
+        default="https://home.googleapis.com/mcp", alias="GOOGLE_HOME_MCP_URL"
+    )
+    google_home_oauth_client_id: str = Field(default="", alias="GOOGLE_HOME_OAUTH_CLIENT_ID")
+    google_home_oauth_client_secret: str = Field(default="", alias="GOOGLE_HOME_OAUTH_CLIENT_SECRET")
+    google_home_oauth_access_token: str = Field(default="", alias="GOOGLE_HOME_OAUTH_ACCESS_TOKEN")
+    google_home_oauth_refresh_token: str = Field(default="", alias="GOOGLE_HOME_OAUTH_REFRESH_TOKEN")
+    google_home_structure_id: str = Field(default="", alias="GOOGLE_HOME_STRUCTURE_ID")
+    google_home_device_ids: str = Field(default="", alias="GOOGLE_HOME_DEVICE_IDS")
+    home_assistant_url: str = Field(default="", alias="HOME_ASSISTANT_URL")
+    home_assistant_token: str = Field(default="", alias="HOME_ASSISTANT_TOKEN")
+    home_assistant_entity_ids: str = Field(
+        default="light.kitchen_lights", alias="HOME_ASSISTANT_ENTITY_IDS"
+    )
+    philips_hue_bridge_ip: str = Field(default="", alias="PHILIPS_HUE_BRIDGE_IP")
+    philips_hue_app_key: str = Field(default="", alias="PHILIPS_HUE_APP_KEY")
+    philips_hue_target_ids: str = Field(default="1", alias="PHILIPS_HUE_TARGET_IDS")
+    govee_api_key: str = Field(default="", alias="GOVEE_API_KEY")
+    lifx_api_token: str = Field(default="", alias="LIFX_API_TOKEN")
+    lifx_selector: str = Field(default="group:Kitchen", alias="LIFX_SELECTOR")
+    wiz_bulb_ips: str = Field(default="", alias="WIZ_BULB_IPS")
+    smart_lights_webhook_url: str = Field(default="", alias="SMART_LIGHTS_WEBHOOK_URL")
+    smart_lights_webhook_auth_header: str = Field(
+        default="", alias="SMART_LIGHTS_WEBHOOK_AUTH_HEADER"
+    )
+
     # Security
     approval_timeout_seconds: int = Field(
         default=120, alias="ZEPHANIAH_APPROVAL_TIMEOUT_SECONDS"

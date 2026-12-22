@@ -11,25 +11,30 @@ interface OrbVisualizerProps {
 }
 
 const STATE_PALETTE: Record<AssistantState, { stroke: string; label: string; sublabel: string }> = {
-  standby: {
+  idle: {
     stroke: '#8a95a5',
+    label: 'Idle',
+    sublabel: 'Waiting · Kitchen lights restored',
+  },
+  standby: {
+    stroke: '#10b981',
     label: 'Standby',
-    sublabel: 'Awaiting "Zephaniah" or command',
+    sublabel: 'Awaiting "Zephaniah" · Emerald 25%',
   },
   listening: {
-    stroke: '#d8a657',
+    stroke: '#2563eb',
     label: 'Listening',
-    sublabel: 'Acoustic VAD active · Barge-in armed',
+    sublabel: 'Wake heard · Royal Blue 25%',
   },
   reasoning: {
-    stroke: '#5fa6a2',
+    stroke: '#14b8a6',
     label: 'Reasoning',
-    sublabel: 'Evaluating memory & tool guardrails',
+    sublabel: 'Formulating response · Teal 45%',
   },
   speaking: {
-    stroke: '#e4b86a',
-    label: 'Speaking',
-    sublabel: 'Multimodal output · Speak to interrupt',
+    stroke: '#14b8a6',
+    label: 'Responding',
+    sublabel: 'Multimodal output · Teal 45%',
   },
   awaiting_approval: {
     stroke: '#d96b52',

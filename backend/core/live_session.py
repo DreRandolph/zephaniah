@@ -753,6 +753,64 @@ class LiveSessionOrchestrator:
                 reply = "No matching memories recorded yet. As we work together or complete onboarding, I will index decisions and projects automatically."
             return await self._finalize_reply(reply, tool_calls=tool_calls, model_used="local-orchestrator")
 
+        # Kitchen / Smart Lights Control
+        if any(k in lowered for k in ("kitchen light", "smart light", "smart bulb", "google home light", "restore light")):
+            if any(k in lowered for k in ("discover", "scan", "find bulb", "find light")):
+                res = await self.router.execute("discover_smart_lights", {}, actor="local_orchestrator")
+                tool_calls.append(res)
+                return await self._finalize_reply(
+                    res.get("result", {}).get("summary") or "Completed smart light discovery.",
+                    tool_calls=tool_calls,
+                    model_used="local-orchestrator",
+                )
+            if any(k in lowered for k in ("restore", "original", "reset", "idle")):
+                res = await self.router.execute(
+                    "set_kitchen_lights_state", {"phase": "idle"}, actor="local_orchestrator"
+                )
+                tool_calls.append(res)
+                return await self._finalize_reply(
+                    res.get("result", {}).get("summary") or "Restored kitchen lights to their original settings.",
+                    tool_calls=tool_calls,
+                    model_used="local-orchestrator",
+                )
+            if any(k in lowered for k in ("blue", "wake")):
+                res = await self.router.execute(
+                    "set_kitchen_lights_state", {"phase": "wake_word"}, actor="local_orchestrator"
+                )
+                tool_calls.append(res)
+                return await self._finalize_reply(
+                    res.get("result", {}).get("summary") or "Set kitchen lights to Wake Word blue at 25%.",
+                    tool_calls=tool_calls,
+                    model_used="local-orchestrator",
+                )
+            if any(k in lowered for k in ("teal", "respond", "speaking")):
+                res = await self.router.execute(
+                    "set_kitchen_lights_state", {"phase": "responding"}, actor="local_orchestrator"
+                )
+                tool_calls.append(res)
+                return await self._finalize_reply(
+                    res.get("result", {}).get("summary") or "Set kitchen lights to Responding teal at 45%.",
+                    tool_calls=tool_calls,
+                    model_used="local-orchestrator",
+                )
+            if any(k in lowered for k in ("emerald", "green", "standby", "stand by")):
+                res = await self.router.execute(
+                    "set_kitchen_lights_state", {"phase": "standby"}, actor="local_orchestrator"
+                )
+                tool_calls.append(res)
+                return await self._finalize_reply(
+                    res.get("result", {}).get("summary") or "Set kitchen lights to Standby emerald green at 25%.",
+                    tool_calls=tool_calls,
+                    model_used="local-orchestrator",
+                )
+            res = await self.router.execute("get_kitchen_lights_status", {}, actor="local_orchestrator")
+            tool_calls.append(res)
+            return await self._finalize_reply(
+                res.get("result", {}).get("summary") or "Kitchen lights sync is active.",
+                tool_calls=tool_calls,
+                model_used="local-orchestrator",
+            )
+
         # Diagnostics
         if any(k in lowered for k in ("diagnostic", "system health", "disk", "uptime")):
             res = await self.router.execute("run_safe_diagnostic", {"command": "uptime"}, actor="local_orchestrator")

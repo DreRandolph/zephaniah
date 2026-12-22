@@ -45,6 +45,9 @@ tiers:
       - get_daily_debrief
       - list_routines
       - check_weather_and_transit
+      # Smart Home (read-only light telemetry & discovery)
+      - get_kitchen_lights_status
+      - discover_smart_lights
 
   tier_2:
     label: "Local Mutation with Notification"
@@ -76,6 +79,9 @@ tiers:
       - upsert_routine
       - log_routine_completion
       - set_deep_work_mode
+      # Smart Home (ambient lighting state sync & local config)
+      - set_kitchen_lights_state
+      - configure_kitchen_lights
 
   tier_3:
     label: "External / Destructive Action"

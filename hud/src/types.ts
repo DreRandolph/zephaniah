@@ -1,4 +1,7 @@
+import type { SmartLightsStatus } from './lib/smartLightsClient';
+
 export type AssistantState =
+  | 'idle'
   | 'standby'
   | 'listening'
   | 'reasoning'
@@ -34,6 +37,7 @@ export interface HudEvent {
     | 'deep_work_changed'
     | 'memory_updated'
     | 'workspace_file_event'
+    | 'smart_lights_updated'
     | 'audio_level'
     | 'history_sync'
     | 'state_snapshot';
@@ -102,6 +106,7 @@ export interface HealthResponse {
     completed: boolean;
     step_index?: number;
   };
+  smart_lights?: SmartLightsStatus;
   tools_registered: number;
   pending_approvals: PendingApproval[];
   hud_clients: number;

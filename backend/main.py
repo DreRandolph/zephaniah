@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
 from backend.config.settings import ZephaniahSettings, get_settings
@@ -32,6 +33,7 @@ from backend.core.live_session import LiveSessionOrchestrator
 from backend.core.memory import MemoryManager
 from backend.core.router import ToolRouter
 from backend.core.scheduler import ProactiveScheduler
+from backend.core.smart_lights import GoogleHomeMCPAdapter, SmartLightsController
 from backend.core.wake_word import WakeWordEngine
 from backend.modules import BaseModule, register_all_modules
 
@@ -60,6 +62,14 @@ class DeepWorkRequest(BaseModel):
     label: str = Field(default="Focused Engineering")
 
 
+class SmartLightsConfigRequest(BaseModel):
+    config: Dict[str, Any] = Field(default_factory=dict)
+
+
+class SmartLightsPreviewRequest(BaseModel):
+    phase: str = Field(default="wake_word", description="wake_word | responding | standby | idle")
+
+
 class ZephaniahRuntime:
     """Holds all wired Zephaniah subsystems for clean lifecycle & test injection."""
 
@@ -68,8 +78,15 @@ class ZephaniahRuntime:
         self.events = EventBus()
         self.memory = MemoryManager(settings=settings, db_path=db_path)
         self.router = ToolRouter(settings=settings, memory=self.memory, events=self.events)
+        self.smart_lights = SmartLightsController(
+            settings=settings, memory=self.memory, events=self.events
+        )
         self.modules: Dict[str, BaseModule] = register_all_modules(
-            settings=settings, memory=self.memory, router=self.router, events=self.events
+            settings=settings,
+            memory=self.memory,
+            router=self.router,
+            events=self.events,
+            smart_lights=self.smart_lights,
         )
         self.live = LiveSessionOrchestrator(
             settings=settings, memory=self.memory, router=self.router, events=self.events
@@ -91,6 +108,7 @@ class ZephaniahRuntime:
         )
 
     async def startup(self) -> None:
+        self.smart_lights.start()
         await self.wake_word.start()
         self.scheduler.start()
         logger.info(
@@ -104,6 +122,7 @@ class ZephaniahRuntime:
         self.scheduler.stop()
         await self.live.stop_live_stream()
         await self.wake_word.stop()
+        await self.smart_lights.stop()
         for mod in self.modules.values():
             await mod.shutdown()
         self.memory.close()
@@ -163,6 +182,7 @@ def create_app(
                 "episodic_count": len(runtime.memory.list_recent_episodes(limit=200)),
             },
             "onboarding": ob_state,
+            "smart_lights": runtime.smart_lights.status(),
             "tools_registered": len(runtime.router.tools),
             "pending_approvals": runtime.router.list_pending_approvals(),
             "hud_clients": runtime.events.client_count,
@@ -270,6 +290,92 @@ def create_app(
         return await runtime.wake_word.trigger_barge_in(source="hud_button")
 
     # ------------------------------------------------------------------
+    # Smart Lighting & Google Home MCP Endpoints (Module G)
+    # ------------------------------------------------------------------
+    @app.get("/api/smart-lights/status")
+    async def get_smart_lights_status() -> Dict[str, Any]:
+        return runtime.smart_lights.status()
+
+    @app.put("/api/smart-lights/config")
+    async def put_smart_lights_config(req: SmartLightsConfigRequest) -> Dict[str, Any]:
+        updated = await runtime.smart_lights.update_config(req.config)
+        return {"ok": True, "status": updated}
+
+    @app.post("/api/smart-lights/discover")
+    async def discover_smart_lights() -> Dict[str, Any]:
+        return await runtime.smart_lights.discover_devices()
+
+    @app.post("/api/smart-lights/preview")
+    async def preview_smart_lights(req: SmartLightsPreviewRequest) -> Dict[str, Any]:
+        return await runtime.smart_lights.sync_for_phase(
+            req.phase, reason="api_preview", force=True
+        )
+
+    @app.post("/api/smart-lights/restore")
+    async def restore_smart_lights() -> Dict[str, Any]:
+        return await runtime.smart_lights.restore_now(reason="api_restore")
+
+    @app.get("/api/smart-lights/google-home/auth-url")
+    async def google_home_auth_url(request: Request) -> Dict[str, Any]:
+        cfg_full = runtime.smart_lights.get_config(redacted=False)
+        gh = cfg_full.get("google_home_mcp") or {}
+        client_id = str(gh.get("client_id") or "").strip()
+        if not client_id:
+            return {
+                "ok": False,
+                "error": "Enter and save your Google Cloud OAuth Client ID first.",
+            }
+        redirect_uri = str(request.base_url).rstrip("/") + "/api/smart-lights/google-home/callback"
+        url = GoogleHomeMCPAdapter.build_oauth_authorize_url(
+            client_id=client_id,
+            redirect_uri=redirect_uri,
+        )
+        return {"ok": True, "auth_url": url, "redirect_uri": redirect_uri}
+
+    @app.get("/api/smart-lights/google-home/callback", include_in_schema=False)
+    async def google_home_oauth_callback(
+        request: Request,
+        code: Optional[str] = None,
+        error: Optional[str] = None,
+    ) -> HTMLResponse:
+        if error or not code:
+            msg = error or "Missing authorization code."
+            return HTMLResponse(
+                f"<html><body style='background:#0b0d10;color:#eceff3;font-family:sans-serif;padding:32px;'>"
+                f"<h2>Google Home Sign-In Cancelled</h2><p>{msg}</p></body></html>",
+                status_code=400,
+            )
+        cfg_full = runtime.smart_lights.get_config(redacted=False)
+        gh = cfg_full.get("google_home_mcp") or {}
+        client_id = str(gh.get("client_id") or "").strip()
+        client_secret = str(gh.get("client_secret") or "").strip()
+        redirect_uri = str(request.base_url).rstrip("/") + "/api/smart-lights/google-home/callback"
+        exchanged = await GoogleHomeMCPAdapter.exchange_oauth_code(
+            client_id=client_id,
+            client_secret=client_secret,
+            code=code,
+            redirect_uri=redirect_uri,
+        )
+        if not exchanged.get("ok"):
+            return HTMLResponse(
+                f"<html><body style='background:#0b0d10;color:#eceff3;font-family:sans-serif;padding:32px;'>"
+                f"<h2>Google Home Token Exchange Failed</h2><p>{exchanged.get('error')}</p></body></html>",
+                status_code=400,
+            )
+        await runtime.smart_lights.save_google_home_tokens(
+            access_token=str(exchanged["access_token"]),
+            refresh_token=str(exchanged.get("refresh_token") or ""),
+            token_expires_at=float(exchanged.get("token_expires_at") or 0),
+        )
+        return HTMLResponse(
+            "<html><body style='background:#0b0d10;color:#eceff3;font-family:sans-serif;padding:32px;'>"
+            "<h2 style='color:#10b981;'>Google Home Connected to Zephaniah</h2>"
+            "<p>Your OAuth tokens have been stored securely in Zephaniah. You can close this tab and click "
+            "<strong>Discover Lights</strong> in Kitchen Lights settings.</p>"
+            "<script>setTimeout(() => window.close(), 1800);</script></body></html>"
+        )
+
+    # ------------------------------------------------------------------
     # Generic Inbound Webhook Receiver (Module E)
     # ------------------------------------------------------------------
     @app.post("/api/webhooks/{source_name}")
@@ -307,6 +413,7 @@ def create_app(
                 "episodic_count": len(runtime.memory.list_recent_episodes(limit=200)),
             },
             "onboarding": ob_state,
+            "smart_lights": runtime.smart_lights.status(),
             "tools_registered": len(runtime.router.tools),
             "pending_approvals": runtime.router.list_pending_approvals(),
             "hud_clients": runtime.events.client_count,
@@ -389,6 +496,20 @@ def create_app(
                     await runtime.wake_word.simulate_wake_word(source="hud_ws")
                 elif msg_type == "barge_in":
                     await runtime.wake_word.trigger_barge_in(source="hud_ws")
+                elif msg_type == "hud_state":
+                    next_state = str(payload.get("state") or "").strip().lower()
+                    if next_state in ("idle", "standby", "listening", "reasoning", "speaking", "awaiting_approval"):
+                        runtime.memory.working.assistant_state = next_state
+                        await runtime.smart_lights.sync_for_phase(
+                            next_state, reason=f"hud_ws:{next_state}"
+                        )
+                elif msg_type == "smart_lights_preview":
+                    phase = str(payload.get("phase") or "wake_word")
+                    await runtime.smart_lights.sync_for_phase(
+                        phase, reason="hud_ws_preview", force=True
+                    )
+                elif msg_type == "smart_lights_restore":
+                    await runtime.smart_lights.restore_now(reason="hud_ws_restore")
                 elif msg_type == "audio_chunk" and payload.get("data"):
                     await runtime.live.push_live_audio_chunk(payload["data"])
                 elif msg_type == "vision_frame" and payload.get("data"):

@@ -23,6 +23,14 @@ import {
   loadSpeechRate,
   saveSpeechRate,
 } from '../lib/speechFormatter';
+import {
+  BrowserSmartLightsEngine,
+  type LightingPhase,
+  mapAssistantStateToLightPhase,
+  type SmartLightDiscoveryResult,
+  type SmartLightsConfig,
+  type SmartLightsStatus,
+} from '../lib/smartLightsClient';
 
 export type WakeCueMode = 'both' | 'chirp' | 'voice';
 
@@ -51,7 +59,7 @@ export function useZephaniahSocket() {
   );
 
   const [connected, setConnected] = useState(false);
-  const [assistantState, setAssistantState] = useState<AssistantState>('standby');
+  const [assistantState, setAssistantState] = useState<AssistantState>('idle');
   const [audioLevel, setAudioLevel] = useState(0);
   const [deepWorkMode, setDeepWorkMode] = useState(false);
   const [events, setEvents] = useState<HudEvent[]>([]);
@@ -66,6 +74,22 @@ export function useZephaniahSocket() {
   const [voiceNeedsGesture, setVoiceNeedsGesture] = useState(false);
   const [wakeCueMode, setWakeCueMode] = useState<WakeCueMode>('both');
   const [speechRate, setSpeechRateState] = useState<number>(() => loadSpeechRate());
+
+  // Smart Lighting / Kitchen Lights state
+  const browserLightsRef = useRef<BrowserSmartLightsEngine | null>(null);
+  const getBrowserLights = useCallback(() => {
+    if (!browserLightsRef.current) {
+      browserLightsRef.current = new BrowserSmartLightsEngine();
+    }
+    return browserLightsRef.current;
+  }, []);
+  const [smartLightsStatus, setSmartLightsStatus] = useState<SmartLightsStatus>(() =>
+    new BrowserSmartLightsEngine().getStatus()
+  );
+  const smartLightsStatusRef = useRef<SmartLightsStatus>(smartLightsStatus);
+  const idleDeadlineRef = useRef<number | null>(null);
+  const idleTickRef = useRef<number | null>(null);
+  const lastSyncedHudStateRef = useRef<AssistantState>('idle');
 
   const browserEngineRef = useRef<BrowserZephaniahEngine | null>(null);
   const getBrowserEngine = useCallback(() => {
@@ -98,6 +122,10 @@ export function useZephaniahSocket() {
   const wakeCueModeRef = useRef<WakeCueMode>('both');
   const speechRateRef = useRef<number>(speechRate);
   const pendingApprovalsRef = useRef<PendingApproval[]>([]);
+
+  useEffect(() => {
+    smartLightsStatusRef.current = smartLightsStatus;
+  }, [smartLightsStatus]);
 
   const setSpeechRate = useCallback((nextRate: number) => {
     const saved = saveSpeechRate(nextRate);
@@ -220,7 +248,14 @@ export function useZephaniahSocket() {
   }, []);
 
   const speakFullText = useCallback(
-    (text: string, options?: { openFollowUpAfter?: boolean; onFinished?: () => void }) => {
+    (
+      text: string,
+      options?: {
+        openFollowUpAfter?: boolean;
+        onFinished?: () => void;
+        stateDuringSpeech?: AssistantState;
+      }
+    ) => {
       if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
         options?.onFinished?.();
         return;
@@ -236,7 +271,7 @@ export function useZephaniahSocket() {
       // Pause speech recognition briefly while speaking so speaker output never self-cancels TTS
       const generation = ++speechGenerationRef.current;
       isSpeakingRef.current = true;
-      setAssistantState('speaking');
+      setAssistantState(options?.stateDuringSpeech ?? 'speaking');
       clearSpeechKeepAlive();
       try {
         recognitionRef.current?.stop();
@@ -344,7 +379,8 @@ export function useZephaniahSocket() {
       if (includeSpokenAck && (mode === 'voice' || mode === 'both')) {
         const phrase = WAKE_ACK_PHRASES[wakeAckIndexRef.current % WAKE_ACK_PHRASES.length];
         wakeAckIndexRef.current += 1;
-        speakFullText(phrase, { openFollowUpAfter: true });
+        // Keep wake-word lighting blue during the short "Hm?" acknowledgment
+        speakFullText(phrase, { openFollowUpAfter: true, stateDuringSpeech: 'listening' });
       } else {
         openFollowUpWindow();
       }
@@ -369,8 +405,17 @@ export function useZephaniahSocket() {
     (snap: { health?: HealthResponse; memory?: MemoryOverview; tools?: ToolSpecManifest[] }) => {
       if (snap.health) {
         setHealth(snap.health);
+        if (snap.health.smart_lights) {
+          setSmartLightsStatus(snap.health.smart_lights);
+        }
         if (!isSpeakingRef.current && !awakeForCommandRef.current) {
-          setAssistantState(snap.health.live_session.assistant_state);
+          const sl = snap.health.smart_lights;
+          const backendState = snap.health.live_session.assistant_state;
+          if (sl && !sl.override_active && sl.active_phase === 'idle' && backendState === 'standby') {
+            setAssistantState('idle');
+          } else {
+            setAssistantState(backendState);
+          }
         }
         setDeepWorkMode(snap.health.memory.working_context.deep_work_mode);
         setPendingApprovals(snap.health.pending_approvals || []);
@@ -458,6 +503,14 @@ export function useZephaniahSocket() {
           }
         );
         setBusy(false);
+        return;
+      }
+
+      if (ev.type === 'smart_lights_updated') {
+        const nextLights = ev.payload as unknown as SmartLightsStatus;
+        if (nextLights && nextLights.current) {
+          setSmartLightsStatus(nextLights);
+        }
         return;
       }
 
@@ -980,8 +1033,202 @@ export function useZephaniahSocket() {
     micActiveRef.current = false;
     setMicActive(false);
     setAudioLevel(0);
-    setAssistantState('standby');
+    setAssistantState(smartLightsStatusRef.current.config.restore_on_mute ? 'idle' : 'standby');
   }, [stopSpeechOutput]);
+
+  // ------------------------------------------------------------------
+  // Kitchen Lights Auto-Sync & Configurable Standby -> Idle Restore Countdown
+  // ------------------------------------------------------------------
+  useEffect(() => {
+    // Sync assistantState transitions to Kitchen Lights (Backend WS or Standalone Browser OS)
+    if (assistantState === lastSyncedHudStateRef.current) {
+      return;
+    }
+    lastSyncedHudStateRef.current = assistantState;
+
+    if (effectiveModeRef.current === 'browser') {
+      const phase = mapAssistantStateToLightPhase(assistantState);
+      void getBrowserLights()
+        .syncPhase(phase)
+        .then((next) => setSmartLightsStatus(next));
+      return;
+    }
+
+    sendWs('hud_state', { state: assistantState });
+  }, [assistantState, getBrowserLights, sendWs]);
+
+  const [idleCountdownTick, setIdleCountdownTick] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (idleTickRef.current !== null) {
+      window.clearInterval(idleTickRef.current);
+      idleTickRef.current = null;
+    }
+    idleDeadlineRef.current = null;
+
+    if (assistantState !== 'standby') {
+      return;
+    }
+
+    const timeoutSec = Math.max(5, smartLightsStatusRef.current.idle_timeout_seconds || 30);
+    const deadline = Date.now() + timeoutSec * 1000;
+    idleDeadlineRef.current = deadline;
+
+    idleTickRef.current = window.setInterval(() => {
+      const remaining = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+      setIdleCountdownTick(remaining);
+      if (remaining <= 0) {
+        if (idleTickRef.current !== null) {
+          window.clearInterval(idleTickRef.current);
+          idleTickRef.current = null;
+        }
+        idleDeadlineRef.current = null;
+        if (!isSpeakingRef.current && !awakeForCommandRef.current && pendingApprovalsRef.current.length === 0) {
+          setAssistantState('idle');
+        }
+      }
+    }, 1000);
+
+    return () => {
+      if (idleTickRef.current !== null) {
+        window.clearInterval(idleTickRef.current);
+        idleTickRef.current = null;
+      }
+    };
+  }, [assistantState]);
+
+  const effectiveSmartLightsStatus = useMemo<SmartLightsStatus>(() => {
+    if (assistantState !== 'standby') {
+      return { ...smartLightsStatus, idle_restore_in_seconds: null };
+    }
+    const countdown =
+      idleCountdownTick ??
+      smartLightsStatus.idle_restore_in_seconds ??
+      smartLightsStatus.idle_timeout_seconds;
+    return { ...smartLightsStatus, idle_restore_in_seconds: countdown };
+  }, [assistantState, idleCountdownTick, smartLightsStatus]);
+
+  const updateSmartLightsConfig = useCallback(
+    async (patch: Partial<SmartLightsConfig>) => {
+      if (effectiveModeRef.current === 'browser') {
+        const updated = getBrowserLights().updateConfig(patch);
+        setSmartLightsStatus(updated);
+        return;
+      }
+      const base = connectionConfigRef.current.backendUrl;
+      const res = await fetch(buildApiUrl(base, '/api/smart-lights/config'), {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ config: patch }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { status?: SmartLightsStatus };
+        if (data.status) setSmartLightsStatus(data.status);
+      }
+    },
+    [getBrowserLights]
+  );
+
+  const discoverSmartLights = useCallback(async (): Promise<SmartLightDiscoveryResult> => {
+    if (effectiveModeRef.current === 'browser') {
+      return getBrowserLights().discover();
+    }
+    const base = connectionConfigRef.current.backendUrl;
+    try {
+      const res = await fetch(buildApiUrl(base, '/api/smart-lights/discover'), { method: 'POST' });
+      const data = (await res.json()) as SmartLightDiscoveryResult;
+      void refreshState();
+      return data;
+    } catch (err) {
+      return {
+        ok: false,
+        provider: smartLightsStatusRef.current.provider,
+        devices: [],
+        error: err instanceof Error ? err.message : 'Discovery failed.',
+      };
+    }
+  }, [getBrowserLights, refreshState]);
+
+  const previewSmartLightPhase = useCallback(
+    (phase: LightingPhase) => {
+      const mappedState: AssistantState =
+        phase === 'wake_word'
+          ? 'listening'
+          : phase === 'responding'
+            ? 'speaking'
+            : phase === 'standby'
+              ? 'standby'
+              : 'idle';
+      setIdleCountdownTick(null);
+      setAssistantState(mappedState);
+      lastSyncedHudStateRef.current = mappedState;
+
+      if (effectiveModeRef.current === 'browser') {
+        void getBrowserLights()
+          .syncPhase(phase, true)
+          .then((next) => setSmartLightsStatus(next));
+        return;
+      }
+
+      if (sendWs('smart_lights_preview', { phase })) return;
+      const base = connectionConfigRef.current.backendUrl;
+      void fetch(buildApiUrl(base, '/api/smart-lights/preview'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phase }),
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (d?.status) setSmartLightsStatus(d.status as SmartLightsStatus);
+        })
+        .catch(() => {});
+    },
+    [getBrowserLights, sendWs]
+  );
+
+  const restoreSmartLights = useCallback(() => {
+    setIdleCountdownTick(null);
+    setAssistantState('idle');
+    lastSyncedHudStateRef.current = 'idle';
+
+    if (effectiveModeRef.current === 'browser') {
+      void getBrowserLights()
+        .syncPhase('idle', true)
+        .then((next) => setSmartLightsStatus(next));
+      return;
+    }
+
+    if (sendWs('smart_lights_restore')) return;
+    const base = connectionConfigRef.current.backendUrl;
+    void fetch(buildApiUrl(base, '/api/smart-lights/restore'), { method: 'POST' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d?.status) setSmartLightsStatus(d.status as SmartLightsStatus);
+      })
+      .catch(() => {});
+  }, [getBrowserLights, sendWs]);
+
+  const getGoogleHomeAuthUrl = useCallback(async () => {
+    if (effectiveModeRef.current === 'browser') {
+      return {
+        ok: false,
+        error:
+          'Google Home MCP OAuth sign-in requires Zephaniah’s Python backend (for secure OAuth code exchange & refresh). Connect your backend in AI & Runtime settings.',
+      };
+    }
+    const base = connectionConfigRef.current.backendUrl;
+    try {
+      const res = await fetch(buildApiUrl(base, '/api/smart-lights/google-home/auth-url'));
+      return (await res.json()) as {
+        ok: boolean;
+        auth_url?: string;
+        redirect_uri?: string;
+        error?: string;
+      };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Failed to request OAuth URL.' };
+    }
+  }, []);
 
   // Automatically arm always-on voice on load (and seamlessly on first gesture if browser defers it)
   useEffect(() => {
@@ -1050,5 +1297,11 @@ export function useZephaniahSocket() {
     effectiveMode,
     updateConnectionConfig,
     resetBrowserMemory,
+    smartLightsStatus: effectiveSmartLightsStatus,
+    updateSmartLightsConfig,
+    discoverSmartLights,
+    previewSmartLightPhase,
+    restoreSmartLights,
+    getGoogleHomeAuthUrl,
   };
 }
