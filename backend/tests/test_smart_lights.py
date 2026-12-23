@@ -485,3 +485,288 @@ async def test_blank_client_draft_does_not_wipe_stored_oauth_tokens(tmp_path: Pa
         await ctrl.stop()
         memory.close()
 
+
+def test_aidot_rgbw_signed_int32_roundtrip_and_rsa_encrypt() -> None:
+    from backend.core.aidot_client import (
+        decode_aidot_rgbw,
+        encode_aidot_rgbw,
+        rsa_encrypt_aidot_password,
+    )
+
+    # Royal Blue (#2563EB), Vivid Teal (#14B8A6), Emerald (#10B981), High-Red (#FF0000 -> negative int32)
+    for rgb in [(37, 99, 235), (20, 184, 166), (16, 185, 129), (255, 0, 0), (128, 64, 32)]:
+        packed = encode_aidot_rgbw(*rgb, 0)
+        assert -2147483648 <= packed <= 2147483647
+        r, g, b, w = decode_aidot_rgbw(packed)
+        assert (r, g, b, w) == (*rgb, 0)
+
+    assert encode_aidot_rgbw(255, 0, 0, 0) == -16777216
+
+    encrypted = rsa_encrypt_aidot_password("super-secret-pass")
+    assert isinstance(encrypted, str) and len(encrypted) > 100
+    assert "super-secret" not in encrypted
+
+
+@pytest.mark.asyncio
+async def test_aidot_cloud_discover_shared_homes_capture_apply_and_restore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from backend.core.aidot_client import encode_aidot_rgbw
+
+    mqtt_publishes: List[Dict[str, Any]] = []
+
+    def _mock_aidot_http(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/v35/users/loginWithFreeVerification"):
+            body = json.loads(request.content.decode("utf-8"))
+            assert body["username"] == "dre@example.com"
+            assert body["countryKey"] == "region:United States"
+            assert body["password"] != "my-aidot-pass"  # must be RSA encrypted
+            return httpx.Response(
+                200,
+                json={
+                    "id": "usr-999",
+                    "accessToken": "aidot-access-xyz",
+                    "refreshToken": "aidot-refresh-xyz",
+                },
+            )
+        if url.endswith("/v35/houses"):
+            assert request.headers["Token"] == "aidot-access-xyz"
+            return httpx.Response(
+                200,
+                json=[
+                    {"id": "house-1", "name": "My Home", "isOwner": True, "rooms": [{"id": "rm-k", "name": "Kitchen"}]},
+                    {"id": "house-2", "name": "Shared Condo", "isOwner": False, "rooms": [{"id": "rm-b", "name": "Bedroom"}]},
+                ],
+            )
+        if "/v35/devices?houseId=house-1" in url:
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": "bulb-kitchen-1",
+                        "name": "Kitchen Overhead",
+                        "type": "light",
+                        "modelId": "LK.light.A001855",
+                        "productId": "prod-rgbw",
+                        "houseId": "house-1",
+                        "roomId": "rm-k",
+                        "online": True,
+                        "password": "bulb-secret-pwd-1",
+                        "aesKey": ["0123456789abcdef"],
+                        "properties": {
+                            "OnOff": "1",
+                            "Dimming": "80",
+                            "CCT": "3000",
+                            "RGBW": "0",
+                            "lastNotifyCctRgbw": "CCT",
+                            "ipAddress": "192.168.1.44",
+                        },
+                    },
+                    {
+                        "id": "bulb-kitchen-2",
+                        "name": "Kitchen Island",
+                        "type": "light",
+                        "modelId": "LK.light.A001855",
+                        "productId": "prod-rgbw",
+                        "houseId": "house-1",
+                        "roomId": "rm-k",
+                        "online": True,
+                        "password": "bulb-secret-pwd-2",
+                        "aesKey": ["fedcba9876543210"],
+                        "properties": {
+                            "OnOff": "0",
+                            "Dimming": "50",
+                            "CCT": "2700",
+                            "lastNotifyCctRgbw": "CCT",
+                        },
+                    },
+                    {
+                        "id": "cam-porch-1",
+                        "name": "Kitchen Window Cam",
+                        "type": "ipc",
+                        "modelId": "LK.IPC.A001513",
+                        "houseId": "house-1",
+                        "roomId": "rm-k",
+                        "online": True,
+                    },
+                ],
+            )
+        if "/v35/devices?houseId=house-2" in url:
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": "bulb-shared-1",
+                        "name": "Bedroom Lamp",
+                        "type": "light",
+                        "modelId": "LK.light.A001855",
+                        "productId": "prod-rgbw",
+                        "houseId": "house-2",
+                        "roomId": "rm-b",
+                        "online": True,
+                        "properties": {"OnOff": "1", "Dimming": "40", "CCT": "2700"},
+                    }
+                ],
+            )
+        if "/v35/products/" in url:
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": "prod-rgbw",
+                        "serviceModules": [
+                            {"identity": "control.light.rgbw"},
+                            {"identity": "control.light.cct", "properties": [{"minValue": 1800, "maxValue": 6500}]},
+                        ],
+                    }
+                ],
+            )
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(_mock_aidot_http)
+    orig_client = httpx.AsyncClient
+
+    def _patched_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        kwargs["transport"] = transport
+        return orig_client(*args, **kwargs)
+
+    monkeypatch.setattr("backend.core.aidot_client.httpx.AsyncClient", _patched_client)
+
+    ctrl, events, memory = _make_controller(tmp_path)
+
+    async def _fake_cloud_set_attr(
+        _aidot_cfg: Dict[str, Any],
+        device_id: str,
+        _device_meta: Dict[str, Any],
+        attr: Dict[str, Any],
+        *,
+        ack_timeout: float = 1.2,
+    ) -> tuple[bool, str | None]:
+        mqtt_publishes.append({"device_id": device_id, "attr": dict(attr)})
+        return True, None
+
+    monkeypatch.setattr(ctrl._aidot.client, "send_cloud_set_attr", _fake_cloud_set_attr)
+
+    try:
+        await ctrl.update_config(
+            {
+                "provider": "aidot",
+                "room_name": "Kitchen",
+                "aidot": {
+                    "username": "dre@example.com",
+                    "password": "my-aidot-pass",
+                    "country_code": "US",
+                    "transport": "cloud",
+                },
+            }
+        )
+
+        # 1. Discover lights across both owned AND shared homes (camera excluded)
+        disc = await ctrl.discover_devices()
+        assert disc["ok"] is True
+        assert disc["houses_count"] == 2
+        discovered_ids = {d["id"] for d in disc["devices"]}
+        assert discovered_ids == {"bulb-kitchen-1", "bulb-kitchen-2", "bulb-shared-1"}
+        assert "cam-porch-1" not in discovered_ids
+        assert disc["matched_device_ids"] == ["bulb-kitchen-1", "bulb-kitchen-2"]
+        assert "device_metadata" not in disc  # must not leak per-bulb keys in discovery payload
+
+        # Client-redacted config must hide account password, access token, and per-bulb LAN keys
+        redacted = ctrl.get_config(redacted=True)
+        assert redacted["_secrets_set"]["aidot.password"] is True
+        assert redacted["_secrets_set"]["aidot.access_token"] is True
+        assert "my-aidot-pass" not in redacted["aidot"]["password"]
+        assert "password" not in redacted["aidot"]["device_metadata"]["bulb-kitchen-1"]
+        assert "aes_key" not in redacted["aidot"]["device_metadata"]["bulb-kitchen-1"]
+        assert redacted["aidot"]["device_ids"] == ["bulb-kitchen-1", "bulb-kitchen-2"]
+
+        # 2. Wake word -> Royal Blue (#2563EB) @ 25% on both Kitchen bulbs
+        await events.emit("wake_word_detected", {"source": "test"})
+        wake_cmds = {m["device_id"]: m["attr"] for m in mqtt_publishes[-2:]}
+        expected_blue = encode_aidot_rgbw(37, 99, 235, 0)
+        assert wake_cmds["bulb-kitchen-1"] == {"OnOff": 1, "Dimming": 25, "RGBW": expected_blue}
+        assert wake_cmds["bulb-kitchen-2"] == {"OnOff": 1, "Dimming": 25, "RGBW": expected_blue}
+
+        # 3. Responding -> Vivid Teal (#14B8A6) @ 45%
+        await events.emit("state_change", {"state": "speaking"})
+        resp_cmds = {m["device_id"]: m["attr"] for m in mqtt_publishes[-2:]}
+        expected_teal = encode_aidot_rgbw(20, 184, 166, 0)
+        assert resp_cmds["bulb-kitchen-1"] == {"OnOff": 1, "Dimming": 45, "RGBW": expected_teal}
+
+        # 4. Standby -> Emerald Green (#10B981) @ 25%
+        await events.emit("state_change", {"state": "standby"})
+        stby_cmds = {m["device_id"]: m["attr"] for m in mqtt_publishes[-2:]}
+        expected_emerald = encode_aidot_rgbw(16, 185, 129, 0)
+        assert stby_cmds["bulb-kitchen-1"] == {"OnOff": 1, "Dimming": 25, "RGBW": expected_emerald}
+
+        # 5. Idle -> restores bulb-kitchen-1 to Warm White 3000K @ 80% AND bulb-kitchen-2 back to OFF!
+        await events.emit("state_change", {"state": "idle"})
+        rest_cmds = {m["device_id"]: m["attr"] for m in mqtt_publishes[-2:]}
+        assert rest_cmds["bulb-kitchen-1"] == {"OnOff": 1, "Dimming": 80, "CCT": 3000}
+        assert rest_cmds["bulb-kitchen-2"] == {"OnOff": 0}
+        assert ctrl.status()["override_active"] is False
+    finally:
+        await ctrl.stop()
+        memory.close()
+
+
+@pytest.mark.asyncio
+async def test_aidot_secret_preservation_and_credential_change_invalidation(tmp_path: Path) -> None:
+    ctrl, _events, memory = _make_controller(tmp_path)
+    try:
+        await ctrl.update_config(
+            {
+                "provider": "aidot",
+                "aidot": {
+                    "username": "user1@example.com",
+                    "password": "password-one",
+                    "country_code": "US",
+                },
+            }
+        )
+        ctrl._persist_aidot_session(
+            {
+                "access_token": "tok-1",
+                "refresh_token": "ref-1",
+                "user_id": "uid-1",
+                "region": "us",
+            }
+        )
+
+        # Updating unrelated settings with blank/masked password keeps existing password + tokens
+        await ctrl.update_config(
+            {
+                "room_name": "Kitchen Island",
+                "aidot": {
+                    "username": "user1@example.com",
+                    "password": "",
+                    "access_token": "",
+                    "device_ids": ["b1"],
+                },
+            }
+        )
+        raw = ctrl.get_config(redacted=False)
+        assert raw["aidot"]["password"] == "password-one"
+        assert raw["aidot"]["access_token"] == "tok-1"
+        assert raw["aidot"]["user_id"] == "uid-1"
+
+        # Explicitly switching account username invalidates cached tokens so next call logs in fresh
+        await ctrl.update_config(
+            {
+                "aidot": {
+                    "username": "shared-home@example.com",
+                    "password": "password-two",
+                }
+            }
+        )
+        raw2 = ctrl.get_config(redacted=False)
+        assert raw2["aidot"]["password"] == "password-two"
+        assert raw2["aidot"]["access_token"] == ""
+        assert raw2["aidot"]["refresh_token"] == ""
+        assert raw2["aidot"]["user_id"] == ""
+    finally:
+        await ctrl.stop()
+        memory.close()
+
+

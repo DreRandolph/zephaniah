@@ -43,7 +43,7 @@ class SmartHomeModule(BaseModule):
             ToolSpec(
                 name="discover_smart_lights",
                 module=self.module_name,
-                description="Discover smart bulbs from the configured lighting provider (Google Home MCP, Home Assistant, Philips Hue, Govee, LIFX, or Simulator).",
+                description="Discover smart bulbs from the configured lighting provider (AiDot, Google Home MCP, Home Assistant, Philips Hue, Govee, LIFX, or Simulator).",
                 parameters={"type": "object", "properties": {}},
                 handler=self.discover_smart_lights,
                 default_tier=1,

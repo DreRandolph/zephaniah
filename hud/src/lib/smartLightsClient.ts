@@ -2,6 +2,7 @@ import type { AssistantState } from '../types';
 
 export type SmartLightProvider =
   | 'simulator'
+  | 'aidot'
   | 'google_home_mcp'
   | 'home_assistant'
   | 'philips_hue'
@@ -43,6 +44,18 @@ export interface SmartLightsConfig {
     standby: LightSceneConfig;
   };
   simulator_baseline: BulbStateSnapshot;
+  aidot: {
+    username: string;
+    password: string;
+    country_code: string;
+    transport: 'cloud' | 'auto' | 'lan';
+    device_ids: string[];
+    access_token?: string;
+    refresh_token?: string;
+    user_id?: string;
+    region?: string;
+    device_metadata?: Record<string, unknown>;
+  };
   google_home_mcp: {
     endpoint_url: string;
     client_id: string;
@@ -108,11 +121,15 @@ export interface DiscoveredLightDevice {
   id: string;
   name: string;
   room?: string;
+  house?: string;
+  model?: string;
   sku?: string;
   type?: string;
-  state?: string;
+  state?: string | Record<string, unknown>;
   matches_room?: boolean;
   online?: boolean;
+  shared_home?: boolean;
+  supports_color?: boolean;
 }
 
 export interface SmartLightDiscoveryResult {
@@ -209,6 +226,13 @@ export const DEFAULT_SMART_LIGHTS_CONFIG: SmartLightsConfig = {
     },
   },
   simulator_baseline: { ...SIMULATOR_BASELINE_PRESETS[0].state },
+  aidot: {
+    username: '',
+    password: '',
+    country_code: 'US',
+    transport: 'cloud',
+    device_ids: [],
+  },
   google_home_mcp: {
     endpoint_url: 'https://home.googleapis.com/mcp',
     client_id: '',
@@ -307,6 +331,10 @@ export function mergeSmartLightsConfig(
     simulator_baseline: {
       ...base.simulator_baseline,
       ...(patch.simulator_baseline || {}),
+    },
+    aidot: {
+      ...base.aidot,
+      ...(patch.aidot || {}),
     },
     google_home_mcp: {
       ...base.google_home_mcp,

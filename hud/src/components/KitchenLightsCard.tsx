@@ -11,6 +11,7 @@ interface KitchenLightsCardProps {
 
 const PROVIDER_SHORT_LABELS: Record<string, string> = {
   simulator: 'SIM',
+  aidot: 'AIDOT',
   google_home_mcp: 'GOOGLE HOME',
   home_assistant: 'HOME ASST',
   philips_hue: 'HUE',

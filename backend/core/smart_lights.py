@@ -8,6 +8,7 @@ Maps Zephaniah's live operational states to ambient room lighting (default: Kitc
 
 Supports pluggable providers:
   - `simulator`       Zero-config virtual Kitchen Lights with live HUD preview & editable baseline
+  - `aidot`           Direct AiDot / Linkind / OREiN smart bulbs (Cloud MQTT + Local LAN TCP:10000, free)
   - `google_home_mcp` Official Google Home MCP Server (`https://home.googleapis.com/mcp`) via OAuth 2.0
   - `home_assistant`  Home Assistant REST API (`/api/states`, `/api/services/light/*`)
   - `philips_hue`     Philips Hue Bridge local REST API
@@ -33,6 +34,12 @@ from urllib.parse import urlencode
 import httpx
 
 from backend.config.settings import ZephaniahSettings
+from backend.core.aidot_client import (
+    AiDotAuthError,
+    AiDotCloudClient,
+    AiDotError,
+    encode_aidot_rgbw,
+)
 from backend.core.events import EventBus
 from backend.core.memory import MemoryManager
 
@@ -45,6 +52,7 @@ GOOGLE_HOME_OAUTH_SCOPE = "https://www.googleapis.com/auth/home.platform.v2"
 
 SUPPORTED_PROVIDERS: Tuple[str, ...] = (
     "simulator",
+    "aidot",
     "google_home_mcp",
     "home_assistant",
     "philips_hue",
@@ -231,6 +239,24 @@ def default_config_from_settings(settings: ZephaniahSettings) -> Dict[str, Any]:
             color_temp_k=3000,
             color_mode="color_temp",
         ).to_dict(),
+        "aidot": {
+            "username": settings.aidot_username or "",
+            "password": settings.aidot_password or "",
+            "country_code": (settings.aidot_country or "US").strip().upper() or "US",
+            "transport": (settings.aidot_transport or "cloud").strip().lower() or "cloud",
+            "device_ids": [
+                d.strip()
+                for d in (settings.aidot_device_ids or "").split(",")
+                if d.strip()
+            ],
+            "access_token": "",
+            "refresh_token": "",
+            "user_id": "",
+            "region": "",
+            "terminal_id": "",
+            "mqtt_session_id": "",
+            "device_metadata": {},
+        },
         "google_home_mcp": {
             "endpoint_url": settings.google_home_mcp_url or GOOGLE_HOME_MCP_URL,
             "client_id": settings.google_home_oauth_client_id or "",
@@ -297,6 +323,9 @@ def _redact_secret(val: str) -> str:
 
 
 SECRET_CONFIG_PATHS = (
+    ("aidot", "password"),
+    ("aidot", "access_token"),
+    ("aidot", "refresh_token"),
     ("google_home_mcp", "client_secret"),
     ("google_home_mcp", "access_token"),
     ("google_home_mcp", "refresh_token"),
@@ -319,6 +348,18 @@ def redact_config_for_client(config: Dict[str, Any]) -> Dict[str, Any]:
             raw = str(sec_obj.get(key) or "")
             configured_secrets[f"{section}.{key}"] = bool(raw.strip())
             sec_obj[key] = _redact_secret(raw) if raw.strip() else ""
+    # Never leak per-bulb LAN passwords or AES keys to the HUD
+    aidot_sec = copy.get("aidot")
+    if isinstance(aidot_sec, dict) and isinstance(aidot_sec.get("device_metadata"), dict):
+        sanitized_meta: Dict[str, Any] = {}
+        for dev_id, meta in aidot_sec["device_metadata"].items():
+            if isinstance(meta, dict):
+                sanitized_meta[dev_id] = {
+                    k: v
+                    for k, v in meta.items()
+                    if k not in ("password", "aes_key")
+                }
+        aidot_sec["device_metadata"] = sanitized_meta
     copy["_secrets_set"] = configured_secrets
     return copy
 
@@ -326,6 +367,39 @@ def redact_config_for_client(config: Dict[str, Any]) -> Dict[str, Any]:
 def _merge_config(existing: Dict[str, Any], patch: Dict[str, Any]) -> Dict[str, Any]:
     """Deep-merge incoming config updates while preserving existing secrets if masked/blank."""
     merged = json.loads(json.dumps(existing))
+
+    # Detect explicit AiDot account credential change before merging so stale tokens are cleared
+    aidot_creds_changed = False
+    if isinstance(patch.get("aidot"), dict) and isinstance(existing.get("aidot"), dict):
+        p_ai = patch["aidot"]
+        e_ai = existing["aidot"]
+        if "username" in p_ai and str(p_ai.get("username") or "").strip() != str(e_ai.get("username") or "").strip():
+            aidot_creds_changed = True
+        if (
+            "country_code" in p_ai
+            and str(p_ai.get("country_code") or "").strip().upper()
+            != str(e_ai.get("country_code") or "").strip().upper()
+        ):
+            aidot_creds_changed = True
+        p_pwd = p_ai.get("password")
+        if (
+            isinstance(p_pwd, str)
+            and p_pwd.strip()
+            and "••••" not in p_pwd
+            and p_pwd != str(e_ai.get("password") or "")
+        ):
+            aidot_creds_changed = True
+
+    _SERVER_MANAGED_NONEMPTY = {
+        ("google_home_mcp", "token_expires_at"),
+        ("google_home_mcp", "device_metadata"),
+        ("aidot", "user_id"),
+        ("aidot", "region"),
+        ("aidot", "terminal_id"),
+        ("aidot", "mqtt_session_id"),
+        ("aidot", "device_metadata"),
+    }
+
     for key, val in patch.items():
         if key == "_secrets_set":
             continue
@@ -340,12 +414,9 @@ def _merge_config(existing: Dict[str, Any], patch: Dict[str, Any]) -> Dict[str, 
                         continue
                 elif isinstance(sub_v, str) and "••••" in sub_v:
                     continue
-                # Never let stale client drafts wipe server-managed OAuth expiry or discovery metadata
-                if (key, sub_k) == ("google_home_mcp", "token_expires_at"):
-                    if not sub_v and merged[key].get("token_expires_at"):
-                        continue
-                if (key, sub_k) == ("google_home_mcp", "device_metadata"):
-                    if not sub_v and merged[key].get("device_metadata"):
+                # Never let stale client drafts wipe server-managed session/discovery metadata
+                if (key, sub_k) in _SERVER_MANAGED_NONEMPTY:
+                    if not sub_v and merged[key].get(sub_k):
                         continue
                 if isinstance(sub_v, dict) and isinstance(merged[key].get(sub_k), dict):
                     merged[key][sub_k].update(sub_v)
@@ -353,6 +424,24 @@ def _merge_config(existing: Dict[str, Any], patch: Dict[str, Any]) -> Dict[str, 
                     merged[key][sub_k] = sub_v
         else:
             merged[key] = val
+
+    # Clear cached AiDot session tokens when the user explicitly changed login credentials
+    if aidot_creds_changed and isinstance(merged.get("aidot"), dict):
+        p_ai = patch.get("aidot") or {}
+        if not (isinstance(p_ai.get("access_token"), str) and p_ai["access_token"].strip() and "••••" not in p_ai["access_token"]):
+            merged["aidot"]["access_token"] = ""
+            merged["aidot"]["refresh_token"] = ""
+            merged["aidot"]["user_id"] = ""
+            merged["aidot"]["region"] = ""
+
+    # Normalize AiDot fields
+    if isinstance(merged.get("aidot"), dict):
+        ai = merged["aidot"]
+        ai["country_code"] = str(ai.get("country_code") or "US").strip().upper() or "US"
+        transport = str(ai.get("transport") or "cloud").strip().lower()
+        ai["transport"] = transport if transport in ("cloud", "auto", "lan") else "cloud"
+        if isinstance(ai.get("device_ids"), str):
+            ai["device_ids"] = [d.strip() for d in ai["device_ids"].split(",") if d.strip()]
 
     # Validate & normalize key fields
     prov = str(merged.get("provider") or "simulator").strip().lower()
@@ -1829,6 +1918,269 @@ class WebhookAdapter(LightProviderAdapter):
         return res
 
 
+class AiDotAdapter(LightProviderAdapter):
+    """Direct AiDot / Linkind / OREiN smart-bulb adapter (Cloud MQTT + Local LAN TCP:10000)."""
+
+    name = "aidot"
+
+    def __init__(
+        self,
+        on_session_updated: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> None:
+        self.client = AiDotCloudClient(on_session_updated=on_session_updated)
+
+    async def close(self) -> None:
+        await self.client.close_mqtt()
+
+    async def _resolve_targets(
+        self, config: Dict[str, Any]
+    ) -> Tuple[List[str], Dict[str, Dict[str, Any]], Optional[str]]:
+        aidot_cfg = config.setdefault("aidot", {})
+        meta_map: Dict[str, Dict[str, Any]] = dict(aidot_cfg.get("device_metadata") or {})
+        raw_ids = aidot_cfg.get("device_ids") or []
+        if isinstance(raw_ids, str):
+            target_ids = [d.strip() for d in raw_ids.split(",") if d.strip()]
+        else:
+            target_ids = [str(d).strip() for d in raw_ids if str(d).strip()]
+
+        # Auto-discover if no target IDs are configured or metadata is missing
+        if not target_ids or any(did not in meta_map for did in target_ids):
+            disc = await self.client.discover_lights(
+                aidot_cfg, room_name=str(config.get("room_name") or "Kitchen")
+            )
+            discovered_meta = disc.get("device_metadata") or {}
+            if isinstance(discovered_meta, dict) and discovered_meta:
+                meta_map.update(discovered_meta)
+                aidot_cfg["device_metadata"] = meta_map
+                self.client._persist_session(aidot_cfg, {"device_metadata": meta_map})
+            if not target_ids:
+                matched = list(disc.get("matched_device_ids") or [])
+                if matched:
+                    target_ids = matched
+                else:
+                    target_ids = [
+                        str(d["id"])
+                        for d in (disc.get("devices") or [])
+                        if isinstance(d, dict) and d.get("id")
+                    ]
+                if target_ids:
+                    aidot_cfg["device_ids"] = target_ids
+                    self.client._persist_session(aidot_cfg, {"device_ids": target_ids})
+
+        if not target_ids:
+            return [], meta_map, "No AiDot light bulbs found on this account."
+        return target_ids, meta_map, None
+
+    async def discover(self, config: Dict[str, Any]) -> Dict[str, Any]:
+        aidot_cfg = config.setdefault("aidot", {})
+        try:
+            return await self.client.discover_lights(
+                aidot_cfg, room_name=str(config.get("room_name") or "Kitchen")
+            )
+        except AiDotAuthError as exc:
+            return {"ok": False, "provider": self.name, "error": str(exc)}
+        except AiDotError as exc:
+            return {"ok": False, "provider": self.name, "error": str(exc)}
+        except Exception as exc:
+            return {"ok": False, "provider": self.name, "error": f"AiDot discovery failed: {exc}"}
+
+    async def capture_state(self, config: Dict[str, Any]) -> Optional[BulbState]:
+        aidot_cfg = config.setdefault("aidot", {})
+        try:
+            target_ids, meta_map, err = await self._resolve_targets(config)
+            if err or not target_ids:
+                return None
+            states_map = await self.client.fetch_fresh_device_states(aidot_cfg, target_ids, meta_map)
+        except Exception as exc:
+            logger.debug("AiDot capture_state fallback to baseline: %s", exc)
+            return None
+
+        if not states_map:
+            return None
+
+        raw_per_bulb: Dict[str, Any] = {}
+        first_parsed: Optional[Dict[str, Any]] = None
+        for did in target_ids:
+            parsed = states_map.get(did)
+            if not parsed:
+                continue
+            raw_per_bulb[did] = parsed
+            if first_parsed is None:
+                first_parsed = parsed
+
+        if first_parsed is None:
+            return None
+
+        on_val = True if first_parsed.get("on") is None else bool(first_parsed["on"])
+        bri = clamp_int(first_parsed.get("brightness_pct", 80), 0, 100, 80)
+        cct = first_parsed.get("color_temp_k")
+        rgb = first_parsed.get("rgb")
+        mode = str(first_parsed.get("color_mode") or ("color_temp" if cct else "rgb"))
+
+        if mode == "rgb" and isinstance(rgb, list) and len(rgb) == 3:
+            rgb_list = [clamp_int(c, 0, 255, 255) for c in rgb]
+            hex_val = rgb_to_hex((rgb_list[0], rgb_list[1], rgb_list[2]))
+        else:
+            mode = "color_temp"
+            cct = clamp_int(cct or 3000, 1800, 6500, 3000)
+            hex_val = kelvin_to_hex(cct)
+            rgb_list = list(hex_to_rgb(hex_val))
+
+        return BulbState(
+            on=on_val,
+            brightness_pct=bri,
+            hex=hex_val,
+            rgb=rgb_list,
+            color_temp_k=cct,
+            color_mode=mode,
+            raw_provider_states={"aidot": raw_per_bulb},
+        )
+
+    async def apply_scene(self, config: Dict[str, Any], scene: LightScene, phase: str) -> Dict[str, Any]:
+        aidot_cfg = config.setdefault("aidot", {})
+        try:
+            target_ids, meta_map, err = await self._resolve_targets(config)
+        except (AiDotAuthError, AiDotError) as exc:
+            return {"ok": False, "provider": self.name, "error": str(exc)}
+        except Exception as exc:
+            return {"ok": False, "provider": self.name, "error": f"AiDot error: {exc}"}
+
+        if err:
+            return {"ok": False, "provider": self.name, "error": err}
+
+        r, g, b = hex_to_rgb(scene.hex)
+        rgbw_val = encode_aidot_rgbw(r, g, b, 0)
+        dim = clamp_int(scene.brightness_pct, 1, 100, 25)
+
+        async def _send_one(did: str) -> Tuple[str, bool, str, Optional[str]]:
+            meta = meta_map.get(did) or {}
+            attr: Dict[str, Any] = {"OnOff": 1, "Dimming": dim}
+            # Include RGBW unless product explicitly reports non-color bulb
+            if meta.get("enable_rgbw", True):
+                attr["RGBW"] = rgbw_val
+            ok, via, send_err = await self.client.set_device_attributes(aidot_cfg, did, meta, attr)
+            return did, ok, via, send_err
+
+        results = await asyncio.gather(*(_send_one(did) for did in target_ids), return_exceptions=True)
+        succeeded = 0
+        used_transports: set[str] = set()
+        errors: List[str] = []
+        for item in results:
+            if isinstance(item, Exception):
+                errors.append(str(item))
+                continue
+            did, ok, via, send_err = item
+            if ok:
+                succeeded += 1
+                used_transports.add(via)
+            else:
+                errors.append(f"{did}: {send_err or 'failed'}")
+
+        via_label = "/".join(sorted(used_transports)) or str(aidot_cfg.get("transport") or "cloud")
+        if succeeded == 0:
+            return {
+                "ok": False,
+                "provider": self.name,
+                "error": "; ".join(errors) or "Failed to reach AiDot bulbs.",
+            }
+        return {
+            "ok": True,
+            "provider": self.name,
+            "transport": via_label,
+            "updated_count": succeeded,
+            "partial_errors": errors or None,
+            "summary": (
+                f"[AiDot {via_label.upper()}] {config.get('room_name', 'Kitchen')} ({succeeded} bulb(s)) "
+                f"-> {scene.label} ({normalize_hex(scene.hex)} @ {dim}%)."
+            ),
+        }
+
+    async def restore_state(self, config: Dict[str, Any], original: BulbState) -> Dict[str, Any]:
+        aidot_cfg = config.setdefault("aidot", {})
+        try:
+            target_ids, meta_map, err = await self._resolve_targets(config)
+        except (AiDotAuthError, AiDotError) as exc:
+            return {"ok": False, "provider": self.name, "error": str(exc)}
+        except Exception as exc:
+            return {"ok": False, "provider": self.name, "error": f"AiDot restore error: {exc}"}
+
+        if err:
+            return {"ok": False, "provider": self.name, "error": err}
+
+        per_bulb_saved = (original.raw_provider_states or {}).get("aidot") or {}
+
+        async def _restore_one(did: str) -> Tuple[str, bool, str, Optional[str]]:
+            meta = meta_map.get(did) or {}
+            saved = per_bulb_saved.get(did) if isinstance(per_bulb_saved, dict) else None
+            if isinstance(saved, dict):
+                was_on = True if saved.get("on") is None else bool(saved["on"])
+                dim = clamp_int(saved.get("brightness_pct", original.brightness_pct), 1, 100, 80)
+                mode = str(saved.get("color_mode") or original.color_mode or "color_temp")
+                cct = saved.get("color_temp_k") or original.color_temp_k
+                rgbw_int = saved.get("rgbw_int32")
+                rgb_saved = saved.get("rgb") or original.rgb
+            else:
+                was_on = bool(original.on)
+                dim = clamp_int(original.brightness_pct, 1, 100, 80)
+                mode = str(original.color_mode or "color_temp")
+                cct = original.color_temp_k
+                rgbw_int = None
+                rgb_saved = original.rgb
+
+            if not was_on:
+                attr: Dict[str, Any] = {"OnOff": 0}
+            elif mode == "rgb":
+                if rgbw_int is not None and rgbw_int != 0:
+                    packed = int(rgbw_int)
+                elif isinstance(rgb_saved, (list, tuple)) and len(rgb_saved) == 3:
+                    packed = encode_aidot_rgbw(int(rgb_saved[0]), int(rgb_saved[1]), int(rgb_saved[2]), 0)
+                else:
+                    r, g, b = hex_to_rgb(original.hex)
+                    packed = encode_aidot_rgbw(r, g, b, 0)
+                attr = {"OnOff": 1, "Dimming": dim, "RGBW": packed}
+            else:
+                cct_min = int(meta.get("cct_min") or 2200)
+                cct_max = int(meta.get("cct_max") or 6500)
+                target_cct = clamp_int(cct or 3000, cct_min, cct_max, 3000)
+                attr = {"OnOff": 1, "Dimming": dim, "CCT": target_cct}
+
+            ok, via, send_err = await self.client.set_device_attributes(aidot_cfg, did, meta, attr)
+            return did, ok, via, send_err
+
+        results = await asyncio.gather(*(_restore_one(did) for did in target_ids), return_exceptions=True)
+        succeeded = 0
+        used_transports: set[str] = set()
+        errors: List[str] = []
+        for item in results:
+            if isinstance(item, Exception):
+                errors.append(str(item))
+                continue
+            did, ok, via, send_err = item
+            if ok:
+                succeeded += 1
+                used_transports.add(via)
+            else:
+                errors.append(f"{did}: {send_err or 'failed'}")
+
+        via_label = "/".join(sorted(used_transports)) or str(aidot_cfg.get("transport") or "cloud")
+        if succeeded == 0:
+            return {
+                "ok": False,
+                "provider": self.name,
+                "error": "; ".join(errors) or "Failed to restore AiDot bulbs.",
+            }
+        return {
+            "ok": True,
+            "provider": self.name,
+            "transport": via_label,
+            "restored_count": succeeded,
+            "summary": (
+                f"[AiDot {via_label.upper()}] Restored {succeeded} {config.get('room_name', 'Kitchen')} "
+                f"bulb(s) to original settings."
+            ),
+        }
+
+
 # ---------------------------------------------------------------------------
 # Main SmartLightsController Orchestrator
 # ---------------------------------------------------------------------------
@@ -1856,8 +2208,10 @@ class SmartLightsController:
 
         self._simulator = SimulatorAdapter()
         self._simulator.set_baseline(BulbState.from_dict(self._config.get("simulator_baseline") or {}), reset_current=True)
+        self._aidot = AiDotAdapter(on_session_updated=self._persist_aidot_session)
         self._adapters: Dict[str, LightProviderAdapter] = {
             "simulator": self._simulator,
+            "aidot": self._aidot,
             "google_home_mcp": GoogleHomeMCPAdapter(on_token_refreshed=self._persist_refreshed_google_token),
             "home_assistant": HomeAssistantAdapter(),
             "philips_hue": PhilipsHueAdapter(),
@@ -1896,6 +2250,15 @@ class SmartLightsController:
         self._config["google_home_mcp"]["token_expires_at"] = expires_at
         self.memory.set_state(self.STATE_CONFIG_KEY, self._config)
 
+    def _persist_aidot_session(self, updates: Dict[str, Any]) -> None:
+        aidot_sec = self._config.setdefault("aidot", {})
+        for k, v in updates.items():
+            if k == "device_metadata" and isinstance(v, dict) and isinstance(aidot_sec.get(k), dict):
+                aidot_sec[k].update(v)
+            else:
+                aidot_sec[k] = v
+        self.memory.set_state(self.STATE_CONFIG_KEY, self._config)
+
     def start(self) -> None:
         if not self._subscribed:
             self.events.subscribe(self._on_event)
@@ -1909,6 +2272,10 @@ class SmartLightsController:
 
     async def stop(self) -> None:
         self._cancel_idle_timer()
+        try:
+            await self._aidot.close()
+        except Exception:
+            pass
         if self._subscribed:
             self.events.unsubscribe(self._on_event)
             self._subscribed = False
@@ -1942,8 +2309,17 @@ class SmartLightsController:
         return redact_config_for_client(self._config) if redacted else json.loads(json.dumps(self._config))
 
     async def update_config(self, patch: Dict[str, Any]) -> Dict[str, Any]:
+        close_aidot = False
         async with self._lock:
+            prev_aidot = dict(self._config.get("aidot") or {})
             self._config = _merge_config(self._config, patch)
+            new_aidot = self._config.get("aidot") or {}
+            if (
+                prev_aidot.get("username") != new_aidot.get("username")
+                or prev_aidot.get("password") != new_aidot.get("password")
+                or prev_aidot.get("country_code") != new_aidot.get("country_code")
+            ):
+                close_aidot = True
             self.memory.set_state(self.STATE_CONFIG_KEY, self._config)
             baseline = BulbState.from_dict(self._config.get("simulator_baseline") or {})
             if not self._override_active:
@@ -1952,6 +2328,8 @@ class SmartLightsController:
                     self._active_on = baseline.on
                     self._active_color_hex = baseline.hex
                     self._active_brightness_pct = baseline.brightness_pct
+        if close_aidot:
+            await self._aidot.close()
         await self._emit_status()
         return self.status()
 
@@ -2104,6 +2482,15 @@ class SmartLightsController:
             if result.get("matched_device_ids") and not (self._config.get("google_home_mcp") or {}).get("device_ids"):
                 patch["google_home_mcp"]["device_ids"] = result["matched_device_ids"]
             await self.update_config(patch)
+        elif result.get("ok") and adapter.name == "aidot":
+            meta = result.pop("device_metadata", None)
+            patch = {"aidot": {}}
+            if isinstance(meta, dict) and meta:
+                patch["aidot"]["device_metadata"] = meta
+            if result.get("matched_device_ids") and not (self._config.get("aidot") or {}).get("device_ids"):
+                patch["aidot"]["device_ids"] = result["matched_device_ids"]
+            if patch["aidot"]:
+                await self.update_config(patch)
         return result
 
     async def test_connection(self) -> Dict[str, Any]:

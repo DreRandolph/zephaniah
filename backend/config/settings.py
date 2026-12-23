@@ -108,6 +108,11 @@ class ZephaniahSettings(BaseSettings):
     google_home_oauth_refresh_token: str = Field(default="", alias="GOOGLE_HOME_OAUTH_REFRESH_TOKEN")
     google_home_structure_id: str = Field(default="", alias="GOOGLE_HOME_STRUCTURE_ID")
     google_home_device_ids: str = Field(default="", alias="GOOGLE_HOME_DEVICE_IDS")
+    aidot_username: str = Field(default="", alias="AIDOT_USERNAME")
+    aidot_password: str = Field(default="", alias="AIDOT_PASSWORD")
+    aidot_country: str = Field(default="US", alias="AIDOT_COUNTRY")
+    aidot_device_ids: str = Field(default="", alias="AIDOT_DEVICE_IDS")
+    aidot_transport: str = Field(default="cloud", alias="AIDOT_TRANSPORT")
     home_assistant_url: str = Field(default="", alias="HOME_ASSISTANT_URL")
     home_assistant_token: str = Field(default="", alias="HOME_ASSISTANT_TOKEN")
     home_assistant_entity_ids: str = Field(

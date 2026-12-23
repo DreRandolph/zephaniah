@@ -31,7 +31,9 @@ import {
   type ModelDiscoveryResult,
 } from '../lib/geminiModels';
 import {
+  DEFAULT_SMART_LIGHTS_CONFIG,
   type LightingPhase,
+  mergeSmartLightsConfig,
   SIMULATOR_BASELINE_PRESETS,
   type SmartLightDiscoveryResult,
   type SmartLightProvider,
@@ -60,6 +62,7 @@ interface SettingsModalProps {
 
 const PROVIDERS: Array<{ id: SmartLightProvider; label: string; sub: string }> = [
   { id: 'simulator', label: 'Simulator', sub: 'Live HUD preview' },
+  { id: 'aidot', label: 'AiDot', sub: 'Cloud + LAN · Free' },
   { id: 'google_home_mcp', label: 'Google Home', sub: 'Official MCP' },
   { id: 'home_assistant', label: 'Home Asst', sub: 'Local REST API' },
   { id: 'philips_hue', label: 'Philips Hue', sub: 'Bridge local' },
@@ -67,6 +70,23 @@ const PROVIDERS: Array<{ id: SmartLightProvider; label: string; sub: string }> =
   { id: 'lifx', label: 'LIFX', sub: 'Cloud HTTP' },
   { id: 'wiz', label: 'WiZ LAN', sub: 'Local UDP' },
   { id: 'webhook', label: 'Webhook', sub: 'Custom bridge' },
+];
+
+const AIDOT_COUNTRIES: Array<{ code: string; label: string }> = [
+  { code: 'US', label: 'US — United States' },
+  { code: 'CA', label: 'CA — Canada' },
+  { code: 'MX', label: 'MX — Mexico' },
+  { code: 'GB', label: 'GB — United Kingdom' },
+  { code: 'DE', label: 'DE — Germany' },
+  { code: 'FR', label: 'FR — France' },
+  { code: 'ES', label: 'ES — Spain' },
+  { code: 'IT', label: 'IT — Italy' },
+  { code: 'NL', label: 'NL — Netherlands' },
+  { code: 'AU', label: 'AU — Australia' },
+  { code: 'NZ', label: 'NZ — New Zealand' },
+  { code: 'JP', label: 'JP — Japan' },
+  { code: 'SG', label: 'SG — Singapore' },
+  { code: 'BR', label: 'BR — Brazil' },
 ];
 
 export const SettingsModal: React.FC<SettingsModalProps> = (props) => {
@@ -110,12 +130,13 @@ const SettingsModalInner: React.FC<SettingsModalProps> = ({
 
   // Kitchen Lights state
   const [lightsDraft, setLightsDraft] = useState<SmartLightsConfig>(() =>
-    structuredClone(smartLightsStatus.config)
+    mergeSmartLightsConfig(DEFAULT_SMART_LIGHTS_CONFIG, structuredClone(smartLightsStatus.config))
   );
   const [discoveringLights, setDiscoveringLights] = useState(false);
   const [lightDiscovery, setLightDiscovery] = useState<SmartLightDiscoveryResult | null>(null);
   const [googleAuthMsg, setGoogleAuthMsg] = useState<string | null>(null);
   const [lightsSavedNotice, setLightsSavedNotice] = useState(false);
+  const [showAidotPassword, setShowAidotPassword] = useState(false);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -183,6 +204,16 @@ const SettingsModalInner: React.FC<SettingsModalProps> = ({
       (smartLightsStatus.config.google_home_mcp?.access_token || '').trim()
   );
 
+  const aidotPasswordSaved = Boolean(
+    smartLightsStatus.config._secrets_set?.['aidot.password'] ||
+      (smartLightsStatus.config.aidot?.password || '').includes('••••')
+  );
+
+  const aidotConnected = Boolean(
+    smartLightsStatus.config._secrets_set?.['aidot.access_token'] ||
+      (smartLightsStatus.config.aidot?.user_id || '').trim()
+  );
+
   const buildSafeLightsPayload = (draft: SmartLightsConfig): Partial<SmartLightsConfig> => {
     const clean = structuredClone(draft);
     // Strip empty or redacted server-managed OAuth fields so stale modal state never overwrites live tokens
@@ -198,6 +229,18 @@ const SettingsModalInner: React.FC<SettingsModalProps> = ({
     }
     delete gh.token_expires_at;
     delete gh.device_metadata;
+
+    // Preserve stored AiDot password & server-managed session tokens unless explicitly changed
+    const ai = clean.aidot as Record<string, unknown>;
+    if (!String(ai.password || '').trim() || String(ai.password || '').includes('••••')) {
+      delete ai.password;
+    }
+    delete ai.access_token;
+    delete ai.refresh_token;
+    delete ai.user_id;
+    delete ai.region;
+    delete ai.device_metadata;
+
     delete clean._secrets_set;
     return clean;
   };
@@ -209,6 +252,18 @@ const SettingsModalInner: React.FC<SettingsModalProps> = ({
       await onSaveSmartLights(buildSafeLightsPayload(lightsDraft));
       const res = await onDiscoverSmartLights();
       setLightDiscovery(res);
+      if (res.ok && lightsDraft.provider === 'aidot') {
+        setLightsDraft((prev) => ({
+          ...prev,
+          aidot: {
+            ...prev.aidot,
+            device_ids:
+              res.matched_device_ids && res.matched_device_ids.length > 0 && prev.aidot.device_ids.length === 0
+                ? res.matched_device_ids
+                : prev.aidot.device_ids,
+          },
+        }));
+      }
       if (res.ok && lightsDraft.provider === 'google_home_mcp') {
         setLightsDraft((prev) => ({
           ...prev,
@@ -327,7 +382,13 @@ const SettingsModalInner: React.FC<SettingsModalProps> = ({
   };
 
   const toggleSelectedDeviceId = (devId: string) => {
-    if (lightsDraft.provider === 'google_home_mcp') {
+    if (lightsDraft.provider === 'aidot') {
+      setLightsDraft((prev) => {
+        const cur = prev.aidot.device_ids;
+        const next = cur.includes(devId) ? cur.filter((x) => x !== devId) : [...cur, devId];
+        return { ...prev, aidot: { ...prev.aidot, device_ids: next } };
+      });
+    } else if (lightsDraft.provider === 'google_home_mcp') {
       setLightsDraft((prev) => {
         const cur = prev.google_home_mcp.device_ids;
         const next = cur.includes(devId) ? cur.filter((x) => x !== devId) : [...cur, devId];
@@ -729,7 +790,7 @@ const SettingsModalInner: React.FC<SettingsModalProps> = ({
                 <label className="block font-mono-tech text-[10px] uppercase tracking-[0.14em] text-[#8e96a4] mb-2">
                   Smart Bulb Provider
                 </label>
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
                   {PROVIDERS.map(({ id, label, sub }) => {
                     const active = lightsDraft.provider === id;
                     return (
@@ -796,6 +857,146 @@ const SettingsModalInner: React.FC<SettingsModalProps> = ({
                         );
                       })}
                     </div>
+                  </div>
+                )}
+
+                {lightsDraft.provider === 'aidot' && (
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-medium text-[#eceff3]">
+                          AiDot / Linkind / OREiN (Direct)
+                        </span>
+                        <span
+                          className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono-tech text-[9px] uppercase tracking-wider border ${
+                            aidotConnected
+                              ? 'bg-[#10b981]/15 border-[#10b981]/45 text-[#6ee7b7]'
+                              : 'bg-[#d8a657]/12 border-[#d8a657]/35 text-[#e5b86c]'
+                          }`}
+                        >
+                          {aidotConnected ? 'Signed In' : 'Sign-In Needed'}
+                        </span>
+                      </div>
+                      <span className="font-mono-tech text-[9px] uppercase tracking-wider text-[#10b981]">
+                        Free · No Google Plan
+                      </span>
+                    </div>
+                    <p className="text-[11px] leading-relaxed text-[#7c8594]">
+                      Controls your AiDot smart bulbs directly over AiDot Cloud MQTT (works from your Render cloud backend while your bulbs stay linked to Google Home).
+                    </p>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <input
+                        id="aidot-username-input"
+                        type="email"
+                        value={lightsDraft.aidot.username}
+                        onChange={(e) =>
+                          setLightsDraft((p) => ({
+                            ...p,
+                            aidot: { ...p.aidot, username: e.target.value },
+                          }))
+                        }
+                        placeholder="AiDot Account Email"
+                        className="rounded-md bg-[#141820] border border-white/[0.08] px-2.5 py-1.5 font-mono-tech text-[11px] text-[#eceff3] placeholder-[#616977] focus:border-[#10b981]/50 focus:outline-none"
+                      />
+                      <div className="relative">
+                        <input
+                          id="aidot-password-input"
+                          type={showAidotPassword ? 'text' : 'password'}
+                          value={lightsDraft.aidot.password}
+                          onChange={(e) =>
+                            setLightsDraft((p) => ({
+                              ...p,
+                              aidot: { ...p.aidot, password: e.target.value },
+                            }))
+                          }
+                          placeholder={
+                            aidotPasswordSaved
+                              ? 'Password saved (leave blank to keep)'
+                              : 'AiDot Account Password'
+                          }
+                          className="w-full rounded-md bg-[#141820] border border-white/[0.08] pl-2.5 pr-8 py-1.5 font-mono-tech text-[11px] text-[#eceff3] placeholder-[#616977] focus:border-[#10b981]/50 focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowAidotPassword((s) => !s)}
+                          title={showAidotPassword ? 'Hide password' : 'Show password'}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 text-[#6b7483] hover:text-[#cfd5de]"
+                        >
+                          {showAidotPassword ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                        </button>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <select
+                        id="aidot-country-select"
+                        value={lightsDraft.aidot.country_code || 'US'}
+                        onChange={(e) =>
+                          setLightsDraft((p) => ({
+                            ...p,
+                            aidot: { ...p.aidot, country_code: e.target.value },
+                          }))
+                        }
+                        className="rounded-md bg-[#141820] border border-white/[0.08] px-2.5 py-1.5 font-mono-tech text-[11px] text-[#cfd5de] focus:border-[#10b981]/50 focus:outline-none"
+                      >
+                        {AIDOT_COUNTRIES.map((c) => (
+                          <option key={c.code} value={c.code}>
+                            {c.label}
+                          </option>
+                        ))}
+                      </select>
+                      <select
+                        id="aidot-transport-select"
+                        value={lightsDraft.aidot.transport || 'cloud'}
+                        onChange={(e) =>
+                          setLightsDraft((p) => ({
+                            ...p,
+                            aidot: {
+                              ...p.aidot,
+                              transport: e.target.value as 'cloud' | 'auto' | 'lan',
+                            },
+                          }))
+                        }
+                        className="rounded-md bg-[#141820] border border-white/[0.08] px-2.5 py-1.5 font-mono-tech text-[11px] text-[#cfd5de] focus:border-[#10b981]/50 focus:outline-none"
+                      >
+                        <option value="cloud">AiDot Cloud MQTT (Recommended · Render)</option>
+                        <option value="auto">Auto (LAN first, Cloud fallback)</option>
+                        <option value="lan">Local LAN Only (Same Wi-Fi)</option>
+                      </select>
+                    </div>
+                    <div className="flex gap-2">
+                      <input
+                        id="aidot-device-ids-input"
+                        type="text"
+                        value={lightsDraft.aidot.device_ids.join(', ')}
+                        onChange={(e) =>
+                          setLightsDraft((p) => ({
+                            ...p,
+                            aidot: {
+                              ...p.aidot,
+                              device_ids: e.target.value
+                                .split(',')
+                                .map((x) => x.trim())
+                                .filter(Boolean),
+                            },
+                          }))
+                        }
+                        placeholder="Kitchen Bulb IDs (auto-filled when you Discover)"
+                        className="flex-1 rounded-md bg-[#141820] border border-white/[0.08] px-2.5 py-1.5 font-mono-tech text-[11px] text-[#eceff3] placeholder-[#616977]"
+                      />
+                      <button
+                        id="aidot-discover-btn"
+                        type="button"
+                        onClick={() => void handleDiscoverLightsClick()}
+                        disabled={discoveringLights}
+                        className="inline-flex items-center gap-1.5 rounded-md bg-[#10b981]/20 border border-[#10b981]/50 px-3 py-1.5 font-mono-tech text-[11px] text-[#6ee7b7] hover:bg-[#10b981]/30 transition-colors disabled:opacity-50 shrink-0"
+                      >
+                        {discoveringLights ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
+                        Discover Bulbs
+                      </button>
+                    </div>
+                    <p className="rounded-md bg-[#141820]/80 border border-white/[0.06] px-2.5 py-1.5 text-[10px] leading-relaxed text-[#8e96a4]">
+                      <span className="text-[#cfd5de] font-medium">Pro tip:</span> AiDot allows one active login per account. If you don&apos;t want Zephaniah to sign out your phone app, create a free second AiDot account, share your Home with it in the AiDot app, and sign in with that shared account here.
+                    </p>
                   </div>
                 )}
 
@@ -1206,15 +1407,17 @@ const SettingsModalInner: React.FC<SettingsModalProps> = ({
                     <div>{lightDiscovery.ok ? lightDiscovery.summary : lightDiscovery.error}</div>
                     {lightDiscovery.ok && lightDiscovery.devices.length > 0 && (
                       <div className="flex flex-wrap gap-1.5">
-                        {lightDiscovery.devices.slice(0, 12).map((dev) => {
+                        {lightDiscovery.devices.slice(0, 16).map((dev) => {
                           const selected =
-                            lightsDraft.provider === 'google_home_mcp'
-                              ? lightsDraft.google_home_mcp.device_ids.includes(dev.id)
-                              : lightsDraft.provider === 'home_assistant'
-                                ? lightsDraft.home_assistant.entity_ids.includes(dev.id)
-                                : lightsDraft.provider === 'philips_hue'
-                                  ? lightsDraft.philips_hue.target_ids.includes(dev.id)
-                                  : false;
+                            lightsDraft.provider === 'aidot'
+                              ? lightsDraft.aidot.device_ids.includes(dev.id)
+                              : lightsDraft.provider === 'google_home_mcp'
+                                ? lightsDraft.google_home_mcp.device_ids.includes(dev.id)
+                                : lightsDraft.provider === 'home_assistant'
+                                  ? lightsDraft.home_assistant.entity_ids.includes(dev.id)
+                                  : lightsDraft.provider === 'philips_hue'
+                                    ? lightsDraft.philips_hue.target_ids.includes(dev.id)
+                                    : false;
                           return (
                             <button
                               key={dev.id}
