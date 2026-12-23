@@ -28,4 +28,4 @@ COPY --from=hud-builder /app/hud/dist ./hud/dist
 RUN mkdir -p /app/data
 EXPOSE 8420
 
-CMD ["sh", "-c", "uvicorn backend.main:app --host 0.0.0.0 --port ${PORT:-8420}"]
+CMD ["sh", "-c", "uvicorn backend.main:app --host 0.0.0.0 --port ${PORT:-8420} --proxy-headers --forwarded-allow-ips='*'"]

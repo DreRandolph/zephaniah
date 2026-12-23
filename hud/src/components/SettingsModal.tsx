@@ -177,11 +177,36 @@ const SettingsModalInner: React.FC<SettingsModalProps> = ({
     }
   };
 
+  const googleHomeConnected = Boolean(
+    smartLightsStatus.config._secrets_set?.['google_home_mcp.access_token'] ||
+      smartLightsStatus.config._secrets_set?.['google_home_mcp.refresh_token'] ||
+      (smartLightsStatus.config.google_home_mcp?.access_token || '').trim()
+  );
+
+  const buildSafeLightsPayload = (draft: SmartLightsConfig): Partial<SmartLightsConfig> => {
+    const clean = structuredClone(draft);
+    // Strip empty or redacted server-managed OAuth fields so stale modal state never overwrites live tokens
+    const gh = clean.google_home_mcp as Record<string, unknown>;
+    if (!String(gh.access_token || '').trim() || String(gh.access_token || '').includes('••••')) {
+      delete gh.access_token;
+    }
+    if (!String(gh.refresh_token || '').trim() || String(gh.refresh_token || '').includes('••••')) {
+      delete gh.refresh_token;
+    }
+    if (!String(gh.client_secret || '').trim() || String(gh.client_secret || '').includes('••••')) {
+      delete gh.client_secret;
+    }
+    delete gh.token_expires_at;
+    delete gh.device_metadata;
+    delete clean._secrets_set;
+    return clean;
+  };
+
   const handleDiscoverLightsClick = async () => {
     setDiscoveringLights(true);
     setLightDiscovery(null);
     try {
-      await onSaveSmartLights(lightsDraft);
+      await onSaveSmartLights(buildSafeLightsPayload(lightsDraft));
       const res = await onDiscoverSmartLights();
       setLightDiscovery(res);
       if (res.ok && lightsDraft.provider === 'google_home_mcp') {
@@ -217,7 +242,7 @@ const SettingsModalInner: React.FC<SettingsModalProps> = ({
 
   const handleGoogleHomeSignIn = async () => {
     setGoogleAuthMsg(null);
-    await onSaveSmartLights(lightsDraft);
+    await onSaveSmartLights(buildSafeLightsPayload(lightsDraft));
     const res = await onGetGoogleHomeAuthUrl();
     if (res.ok && res.auth_url) {
       window.open(res.auth_url, '_blank', 'noopener,noreferrer');
@@ -234,7 +259,7 @@ const SettingsModalInner: React.FC<SettingsModalProps> = ({
     if (activeTab === 'lights') {
       setSaving(true);
       try {
-        await onSaveSmartLights(lightsDraft);
+        await onSaveSmartLights(buildSafeLightsPayload(lightsDraft));
         setLightsSavedNotice(true);
         window.setTimeout(() => setLightsSavedNotice(false), 1800);
         onClose();
@@ -777,9 +802,20 @@ const SettingsModalInner: React.FC<SettingsModalProps> = ({
                 {lightsDraft.provider === 'google_home_mcp' && (
                   <div className="space-y-2.5">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-medium text-[#eceff3]">
-                        Google Home MCP Server (Official)
-                      </span>
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-medium text-[#eceff3]">
+                          Google Home MCP Server (Official)
+                        </span>
+                        <span
+                          className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono-tech text-[9px] uppercase tracking-wider border ${
+                            googleHomeConnected
+                              ? 'bg-[#10b981]/15 border-[#10b981]/45 text-[#6ee7b7]'
+                              : 'bg-[#d8a657]/12 border-[#d8a657]/35 text-[#e5b86c]'
+                          }`}
+                        >
+                          {googleHomeConnected ? 'OAuth Connected' : 'Sign-In Required'}
+                        </span>
+                      </div>
                       <a
                         href="https://developers.home.google.com/mcp/home"
                         target="_blank"
@@ -860,7 +896,11 @@ const SettingsModalInner: React.FC<SettingsModalProps> = ({
                           google_home_mcp: { ...p.google_home_mcp, access_token: e.target.value },
                         }))
                       }
-                      placeholder="OAuth Access Token (optional if using Sign In button below)"
+                      placeholder={
+                        googleHomeConnected
+                          ? 'OAuth token stored securely on backend (leave blank to keep)'
+                          : 'OAuth Access Token (optional if using Sign In button below)'
+                      }
                       className="w-full rounded-md bg-[#141820] border border-white/[0.08] px-2.5 py-1.5 font-mono-tech text-[11px] text-[#eceff3] placeholder-[#616977]"
                     />
                     <div className="flex flex-wrap gap-2">
@@ -870,7 +910,7 @@ const SettingsModalInner: React.FC<SettingsModalProps> = ({
                         className="inline-flex items-center gap-1.5 rounded-md bg-[#2563eb]/20 border border-[#2563eb]/50 px-3 py-1.5 font-mono-tech text-[11px] text-[#93c5fd] hover:bg-[#2563eb]/30 transition-colors"
                       >
                         <ExternalLink className="h-3 w-3" />
-                        Sign in with Google Home
+                        {googleHomeConnected ? 'Re-authenticate Google Home' : 'Sign in with Google Home'}
                       </button>
                       <button
                         type="button"
@@ -1258,7 +1298,7 @@ const SettingsModalInner: React.FC<SettingsModalProps> = ({
                         <button
                           type="button"
                           onClick={async () => {
-                            await onSaveSmartLights(lightsDraft);
+                            await onSaveSmartLights(buildSafeLightsPayload(lightsDraft));
                             onPreviewLightPhase(key);
                           }}
                           className="rounded border border-white/[0.1] bg-[#0d1014] px-2 py-1 font-mono-tech text-[10px] text-[#cfd5de] hover:border-[#d8a657]/50"

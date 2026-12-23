@@ -296,21 +296,24 @@ def _redact_secret(val: str) -> str:
     return f"{clean[:4]}••••{clean[-4:]}"
 
 
+SECRET_CONFIG_PATHS = (
+    ("google_home_mcp", "client_secret"),
+    ("google_home_mcp", "access_token"),
+    ("google_home_mcp", "refresh_token"),
+    ("home_assistant", "token"),
+    ("philips_hue", "app_key"),
+    ("govee", "api_key"),
+    ("lifx", "api_token"),
+    ("webhook", "auth_header"),
+)
+SECRET_CONFIG_PATH_SET = set(SECRET_CONFIG_PATHS)
+
+
 def redact_config_for_client(config: Dict[str, Any]) -> Dict[str, Any]:
     """Return a client-safe copy indicating whether secrets are set without leaking raw tokens."""
     copy = json.loads(json.dumps(config))
-    secret_paths = [
-        ("google_home_mcp", "client_secret"),
-        ("google_home_mcp", "access_token"),
-        ("google_home_mcp", "refresh_token"),
-        ("home_assistant", "token"),
-        ("philips_hue", "app_key"),
-        ("govee", "api_key"),
-        ("lifx", "api_token"),
-        ("webhook", "auth_header"),
-    ]
     configured_secrets: Dict[str, bool] = {}
-    for section, key in secret_paths:
+    for section, key in SECRET_CONFIG_PATHS:
         sec_obj = copy.get(section)
         if isinstance(sec_obj, dict):
             raw = str(sec_obj.get(key) or "")
@@ -321,16 +324,29 @@ def redact_config_for_client(config: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _merge_config(existing: Dict[str, Any], patch: Dict[str, Any]) -> Dict[str, Any]:
-    """Deep-merge incoming config updates while preserving existing secrets if masked/omitted."""
+    """Deep-merge incoming config updates while preserving existing secrets if masked/blank."""
     merged = json.loads(json.dumps(existing))
     for key, val in patch.items():
         if key == "_secrets_set":
             continue
         if isinstance(val, dict) and isinstance(merged.get(key), dict):
             for sub_k, sub_v in val.items():
-                # Preserve existing secret if user submitted a redacted mask
-                if isinstance(sub_v, str) and "••••" in sub_v:
+                # Preserve existing secret if client sent a redacted mask or empty string
+                if (key, sub_k) in SECRET_CONFIG_PATH_SET:
+                    if sub_v is None or (
+                        isinstance(sub_v, str)
+                        and (not sub_v.strip() or "••••" in sub_v)
+                    ):
+                        continue
+                elif isinstance(sub_v, str) and "••••" in sub_v:
                     continue
+                # Never let stale client drafts wipe server-managed OAuth expiry or discovery metadata
+                if (key, sub_k) == ("google_home_mcp", "token_expires_at"):
+                    if not sub_v and merged[key].get("token_expires_at"):
+                        continue
+                if (key, sub_k) == ("google_home_mcp", "device_metadata"):
+                    if not sub_v and merged[key].get("device_metadata"):
+                        continue
                 if isinstance(sub_v, dict) and isinstance(merged[key].get(sub_k), dict):
                     merged[key][sub_k].update(sub_v)
                 else:

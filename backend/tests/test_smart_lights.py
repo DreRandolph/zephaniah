@@ -444,3 +444,44 @@ def test_smart_lights_rest_api_websocket_and_natural_language(tmp_path: Path) ->
         nl = client.post("/api/command", json={"text": "Check kitchen lights status"}).json()
         assert nl["ok"] is True
         assert "kitchen" in nl["reply"].lower()
+
+
+@pytest.mark.asyncio
+async def test_blank_client_draft_does_not_wipe_stored_oauth_tokens(tmp_path: Path) -> None:
+    ctrl, _events, memory = _make_controller(tmp_path)
+    try:
+        # Simulate Google Home OAuth callback storing fresh access & refresh tokens
+        await ctrl.save_google_home_tokens(
+            access_token="ya29.real-access-token",
+            refresh_token="1//real-refresh-token",
+            token_expires_at=9999999999.0,
+        )
+
+        # Simulate stale open SettingsModal sending empty strings & token_expires_at=0 on Discover/Save
+        await ctrl.update_config(
+            {
+                "provider": "google_home_mcp",
+                "room_name": "Kitchen",
+                "google_home_mcp": {
+                    "client_id": "12345.apps.googleusercontent.com",
+                    "client_secret": "",
+                    "access_token": "",
+                    "refresh_token": "",
+                    "token_expires_at": 0,
+                    "device_metadata": {},
+                },
+            }
+        )
+
+        raw_cfg = ctrl.get_config(redacted=False)
+        assert raw_cfg["google_home_mcp"]["access_token"] == "ya29.real-access-token"
+        assert raw_cfg["google_home_mcp"]["refresh_token"] == "1//real-refresh-token"
+        assert raw_cfg["google_home_mcp"]["token_expires_at"] == 9999999999.0
+
+        redacted = ctrl.get_config(redacted=True)
+        assert redacted["_secrets_set"]["google_home_mcp.access_token"] is True
+        assert redacted["_secrets_set"]["google_home_mcp.refresh_token"] is True
+    finally:
+        await ctrl.stop()
+        memory.close()
+

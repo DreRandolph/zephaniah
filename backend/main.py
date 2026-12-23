@@ -315,6 +315,15 @@ def create_app(
     async def restore_smart_lights() -> Dict[str, Any]:
         return await runtime.smart_lights.restore_now(reason="api_restore")
 
+    def _google_home_callback_uri(request: Request) -> str:
+        proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "http").split(",")[0].strip()
+        host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc).split(",")[0].strip()
+        if host and not host.startswith(("127.0.0.1", "localhost")) and proto == "http":
+            proto = "https"
+        if host:
+            return f"{proto}://{host}/api/smart-lights/google-home/callback"
+        return str(request.base_url).rstrip("/") + "/api/smart-lights/google-home/callback"
+
     @app.get("/api/smart-lights/google-home/auth-url")
     async def google_home_auth_url(request: Request) -> Dict[str, Any]:
         cfg_full = runtime.smart_lights.get_config(redacted=False)
@@ -325,7 +334,7 @@ def create_app(
                 "ok": False,
                 "error": "Enter and save your Google Cloud OAuth Client ID first.",
             }
-        redirect_uri = str(request.base_url).rstrip("/") + "/api/smart-lights/google-home/callback"
+        redirect_uri = _google_home_callback_uri(request)
         url = GoogleHomeMCPAdapter.build_oauth_authorize_url(
             client_id=client_id,
             redirect_uri=redirect_uri,
@@ -349,7 +358,7 @@ def create_app(
         gh = cfg_full.get("google_home_mcp") or {}
         client_id = str(gh.get("client_id") or "").strip()
         client_secret = str(gh.get("client_secret") or "").strip()
-        redirect_uri = str(request.base_url).rstrip("/") + "/api/smart-lights/google-home/callback"
+        redirect_uri = _google_home_callback_uri(request)
         exchanged = await GoogleHomeMCPAdapter.exchange_oauth_code(
             client_id=client_id,
             client_secret=client_secret,
