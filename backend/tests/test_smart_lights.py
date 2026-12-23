@@ -63,11 +63,12 @@ async def test_kitchen_lights_full_state_lifecycle_and_original_restore(tmp_path
         assert st_wake["original_snapshot"]["hex"] == "#FFE0B2"
         assert st_wake["original_snapshot"]["brightness_pct"] == 80
 
-        # 2. Responding (reasoning / speaking) -> Vivid Teal @ 45% (original snapshot preserved!)
+        # 2. Responding (reasoning / speaking) -> Blue <-> Purple pulse @ 45% (original snapshot preserved!)
         await events.emit("state_change", {"state": "speaking"})
         st_resp = ctrl.status()
         assert st_resp["active_phase"] == "responding"
-        assert st_resp["current"]["hex"] == "#14B8A6"
+        assert st_resp["current"]["hex"] == "#2563EB"
+        assert st_resp["scenes"]["responding"]["pulse_hex"] == "#9333EA"
         assert st_resp["current"]["brightness_pct"] == 45
         assert st_resp["original_snapshot"]["hex"] == "#FFE0B2"
         assert st_resp["original_snapshot"]["brightness_pct"] == 80
@@ -395,7 +396,8 @@ def test_smart_lights_rest_api_websocket_and_natural_language(tmp_path: Path) ->
         assert st["room_name"] == "Kitchen"
         assert st["scenes"]["wake_word"]["hex"] == "#2563EB"
         assert st["scenes"]["wake_word"]["brightness_pct"] == 25
-        assert st["scenes"]["responding"]["hex"] == "#14B8A6"
+        assert st["scenes"]["responding"]["hex"] == "#2563EB"
+        assert st["scenes"]["responding"]["pulse_hex"] == "#9333EA"
         assert st["scenes"]["responding"]["brightness_pct"] == 45
         assert st["scenes"]["standby"]["hex"] == "#10B981"
         assert st["scenes"]["standby"]["brightness_pct"] == 25
@@ -428,7 +430,7 @@ def test_smart_lights_rest_api_websocket_and_natural_language(tmp_path: Path) ->
         assert p1["status"]["current"]["brightness_pct"] == 25
 
         p2 = client.post("/api/smart-lights/preview", json={"phase": "responding"}).json()
-        assert p2["status"]["current"]["hex"] == "#14B8A6"
+        assert p2["status"]["current"]["hex"] == "#2563EB"
         assert p2["status"]["current"]["brightness_pct"] == 45
 
         p3 = client.post("/api/smart-lights/preview", json={"phase": "standby"}).json()
@@ -688,11 +690,10 @@ async def test_aidot_cloud_discover_shared_homes_capture_apply_and_restore(
         assert wake_cmds["bulb-kitchen-1"] == {"OnOff": 1, "Dimming": 25, "RGBW": expected_blue}
         assert wake_cmds["bulb-kitchen-2"] == {"OnOff": 1, "Dimming": 25, "RGBW": expected_blue}
 
-        # 3. Responding -> Vivid Teal (#14B8A6) @ 45%
+        # 3. Responding -> Blue <-> Purple pulse starting at Royal Blue (#2563EB) @ 45%
         await events.emit("state_change", {"state": "speaking"})
         resp_cmds = {m["device_id"]: m["attr"] for m in mqtt_publishes[-2:]}
-        expected_teal = encode_aidot_rgbw(20, 184, 166, 0)
-        assert resp_cmds["bulb-kitchen-1"] == {"OnOff": 1, "Dimming": 45, "RGBW": expected_teal}
+        assert resp_cmds["bulb-kitchen-1"] == {"OnOff": 1, "Dimming": 45, "RGBW": expected_blue}
 
         # 4. Standby -> Emerald Green (#10B981) @ 25%
         await events.emit("state_change", {"state": "standby"})
@@ -768,5 +769,107 @@ async def test_aidot_secret_preservation_and_credential_change_invalidation(tmp_
     finally:
         await ctrl.stop()
         memory.close()
+
+
+@pytest.mark.asyncio
+async def test_responding_blue_purple_smooth_pulse_and_legacy_migration(tmp_path: Path) -> None:
+    from backend.core.smart_lights import interpolate_hex
+
+    # Verify smooth midpoint interpolation between Blue (#2563EB) and Purple (#9333EA)
+    assert interpolate_hex("#2563EB", "#9333EA", 0.0) == "#2563EB"
+    assert interpolate_hex("#2563EB", "#9333EA", 1.0) == "#9333EA"
+    mid = interpolate_hex("#2563EB", "#9333EA", 0.5)
+    assert mid == "#5C4BEA"
+
+    ctrl, events, memory = _make_controller(tmp_path)
+    try:
+        # Legacy persisted Vivid Teal responding scene should auto-upgrade to Blue <-> Purple pulse
+        await ctrl.update_config(
+            {
+                "scenes": {
+                    "responding": {
+                        "label": "Responding · Vivid Teal",
+                        "hex": "#14B8A6",
+                        "brightness_pct": 45,
+                    }
+                }
+            }
+        )
+        migrated = ctrl.status()["scenes"]["responding"]
+        assert migrated["hex"] == "#2563EB"
+        assert migrated["pulse_hex"] == "#9333EA"
+
+        # Trigger responding and verify smooth pulse shifts color away from pure start blue toward purple
+        await events.emit("state_change", {"state": "speaking"})
+        await asyncio.sleep(0.55)
+        st_pulsing = ctrl.status()
+        assert st_pulsing["active_phase"] == "responding"
+        assert st_pulsing["current"]["hex"] != "#2563EB"
+        assert st_pulsing["current"]["brightness_pct"] == 45
+
+        # Transitioning to idle cancels pulse cleanly and restores original baseline
+        await events.emit("state_change", {"state": "idle"})
+        assert ctrl._pulse_task is None
+        assert ctrl.status()["current"]["hex"] == "#FFE0B2"
+    finally:
+        await ctrl.stop()
+        memory.close()
+
+
+def test_farewell_utterances_automatically_progress_to_idle_and_restore_lights(tmp_path: Path) -> None:
+    from backend.core.live_session import is_farewell_utterance
+
+    for phrase in [
+        "bye",
+        "Bye bye!",
+        "goodbye Zephaniah",
+        "see you later",
+        "Thanks, see you later!",
+        "see ya",
+        "goodnight",
+        "alright, talk to you later",
+        "that's all for now",
+        "ok I'm done",
+        "stand down",
+    ]:
+        assert is_farewell_utterance(phrase) is True, f"Expected farewell: {phrase!r}"
+
+    for phrase in [
+        "stand by",
+        "buy some groceries",
+        "remind me later to email Bob",
+        "can we bypass this check?",
+        "hello Zephaniah",
+    ]:
+        assert is_farewell_utterance(phrase) is False, f"False positive farewell: {phrase!r}"
+
+    settings = ZephaniahSettings(
+        sqlite_path=str(tmp_path / "farewell.db"),
+        daemons_enabled=False,
+        audio_enabled=False,
+        allowed_workspaces_raw=str(tmp_path),
+        user_context_file=str(tmp_path / "user_context.md"),
+    )
+    app = create_app(settings=settings, db_path=tmp_path / "farewell.db")
+
+    with TestClient(app) as client:
+        # Activate lights via wake word
+        wake = client.post("/api/smart-lights/preview", json={"phase": "wake_word"}).json()
+        assert wake["status"]["override_active"] is True
+        assert wake["status"]["current"]["hex"] == "#2563EB"
+
+        # Saying "see you later" returns farewell=True, progresses straight to idle, and restores original lights!
+        res = client.post("/api/command", json={"text": "See you later"}).json()
+        assert res["ok"] is True
+        assert res["farewell"] is True
+        assert "see you later" in res["reply"].lower() or "standing down" in res["reply"].lower()
+
+        health = client.get("/api/health").json()
+        assert health["memory"]["working_context"]["assistant_state"] == "idle"
+        assert health["smart_lights"]["active_phase"] == "idle"
+        assert health["smart_lights"]["override_active"] is False
+        assert health["smart_lights"]["current"]["hex"] == "#FFE0B2"
+        assert health["smart_lights"]["current"]["brightness_pct"] == 80
+
 
 

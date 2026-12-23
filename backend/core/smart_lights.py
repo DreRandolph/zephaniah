@@ -2,7 +2,7 @@
 
 Maps Zephaniah's live operational states to ambient room lighting (default: Kitchen Lights):
   - Wake word heard (`listening`)        -> Royal Blue (#2563EB) @ 25% brightness
-  - Responding (`reasoning`, `speaking`) -> Vivid Teal (#14B8A6) @ 45% brightness
+  - Responding (`reasoning`, `speaking`) -> Smooth Blue ↔ Purple pulse (#2563EB ↔ #9333EA) @ 45% brightness
   - Standing by (`standby`)              -> Emerald Green (#10B981) @ 25% brightness
   - Waiting / Idle (`idle`)              -> Restores the exact pre-Zephaniah light settings
 
@@ -24,6 +24,7 @@ import asyncio
 import colorsys
 import json
 import logging
+import math
 import socket
 import time
 from dataclasses import dataclass, field
@@ -140,6 +141,20 @@ def kelvin_to_hex(kelvin: int) -> str:
     return "#EBF4FF"
 
 
+def interpolate_hex(hex_a: str, hex_b: str, mix: float) -> str:
+    """Smoothly blend two hex colors where mix=0.0 is hex_a and mix=1.0 is hex_b."""
+    m = max(0.0, min(1.0, float(mix)))
+    r1, g1, b1 = hex_to_rgb(hex_a)
+    r2, g2, b2 = hex_to_rgb(hex_b)
+    return rgb_to_hex(
+        (
+            int(round(r1 + (r2 - r1) * m)),
+            int(round(g1 + (g2 - g1) * m)),
+            int(round(b1 + (b2 - b1) * m)),
+        )
+    )
+
+
 # ---------------------------------------------------------------------------
 # Data Models
 # ---------------------------------------------------------------------------
@@ -150,12 +165,14 @@ class LightScene:
     label: str
     hex: str
     brightness_pct: int
+    pulse_hex: Optional[str] = None
+    pulse_period_seconds: float = 3.6
 
     def to_dict(self) -> Dict[str, Any]:
         hex_norm = normalize_hex(self.hex)
         rgb = hex_to_rgb(hex_norm)
         hue, sat, _ = rgb_to_hsv_degrees(rgb)
-        return {
+        out: Dict[str, Any] = {
             "label": self.label,
             "hex": hex_norm,
             "rgb": list(rgb),
@@ -163,6 +180,13 @@ class LightScene:
             "saturation": sat,
             "brightness_pct": clamp_int(self.brightness_pct, 1, 100, 25),
         }
+        if self.pulse_hex:
+            pulse_norm = normalize_hex(self.pulse_hex, hex_norm)
+            out["pulse_hex"] = pulse_norm
+            out["pulse_period_seconds"] = max(1.2, min(12.0, float(self.pulse_period_seconds or 3.6)))
+        else:
+            out["pulse_hex"] = None
+        return out
 
 
 @dataclass
@@ -212,7 +236,13 @@ class BulbState:
 def default_scenes() -> Dict[str, Dict[str, Any]]:
     return {
         "wake_word": LightScene("Wake Word · Royal Blue", "#2563EB", 25).to_dict(),
-        "responding": LightScene("Responding · Vivid Teal", "#14B8A6", 45).to_dict(),
+        "responding": LightScene(
+            "Responding · Blue ↔ Purple",
+            "#2563EB",
+            45,
+            pulse_hex="#9333EA",
+            pulse_period_seconds=3.6,
+        ).to_dict(),
         "standby": LightScene("Standby · Emerald Green", "#10B981", 25).to_dict(),
     }
 
@@ -458,14 +488,32 @@ def _merge_config(existing: Dict[str, Any], patch: Dict[str, Any]) -> Dict[str, 
     norm_scenes: Dict[str, Dict[str, Any]] = {}
     for scene_key, default_scene in base_scenes.items():
         candidate = raw_scenes.get(scene_key) if isinstance(raw_scenes.get(scene_key), dict) else {}
+        cand_hex = normalize_hex(str(candidate.get("hex") or default_scene["hex"]), default_scene["hex"])
+        cand_label = str(candidate.get("label") or default_scene["label"])
+        cand_pulse = candidate.get("pulse_hex") if "pulse_hex" in candidate else default_scene.get("pulse_hex")
+
+        # Auto-migrate untouched legacy Teal responding default to the new smooth Blue <-> Purple pulse
+        if (
+            scene_key == "responding"
+            and cand_hex == "#14B8A6"
+            and "teal" in cand_label.lower()
+        ):
+            cand_hex = default_scene["hex"]
+            cand_label = default_scene["label"]
+            cand_pulse = default_scene.get("pulse_hex")
+
         norm_scenes[scene_key] = LightScene(
-            label=str(candidate.get("label") or default_scene["label"]),
-            hex=normalize_hex(str(candidate.get("hex") or default_scene["hex"]), default_scene["hex"]),
+            label=cand_label,
+            hex=cand_hex,
             brightness_pct=clamp_int(
                 candidate.get("brightness_pct", default_scene["brightness_pct"]),
                 1,
                 100,
                 default_scene["brightness_pct"],
+            ),
+            pulse_hex=normalize_hex(str(cand_pulse), cand_hex) if cand_pulse else None,
+            pulse_period_seconds=float(
+                candidate.get("pulse_period_seconds") or default_scene.get("pulse_period_seconds") or 3.6
             ),
         ).to_dict()
     merged["scenes"] = norm_scenes
@@ -2242,6 +2290,8 @@ class SmartLightsController:
         self._last_updated_at: Optional[str] = None
         self._idle_deadline: Optional[float] = None
         self._idle_task: Optional[asyncio.Task[None]] = None
+        self._pulse_task: Optional[asyncio.Task[None]] = None
+        self._pulse_generation: int = 0
         self._lock = asyncio.Lock()
         self._subscribed = False
 
@@ -2272,6 +2322,7 @@ class SmartLightsController:
 
     async def stop(self) -> None:
         self._cancel_idle_timer()
+        self._cancel_pulse_timer()
         try:
             await self._aidot.close()
         except Exception:
@@ -2285,6 +2336,71 @@ class SmartLightsController:
         if self._idle_task and not self._idle_task.done():
             self._idle_task.cancel()
         self._idle_task = None
+
+    def _cancel_pulse_timer(self) -> None:
+        self._pulse_generation += 1
+        if self._pulse_task and not self._pulse_task.done():
+            self._pulse_task.cancel()
+        self._pulse_task = None
+
+    def _start_scene_pulse(self, scene: LightScene, phase: str) -> None:
+        self._cancel_pulse_timer()
+        if not scene.pulse_hex:
+            return
+        start_hex = normalize_hex(scene.hex)
+        end_hex = normalize_hex(scene.pulse_hex, start_hex)
+        if start_hex == end_hex:
+            return
+
+        gen = self._pulse_generation
+        period = max(1.2, min(12.0, float(scene.pulse_period_seconds or 3.6)))
+        is_sim = str(self._config.get("provider") or "simulator") == "simulator"
+        step_interval = 0.25 if is_sim else 0.75
+
+        async def _pulse_loop() -> None:
+            started_at = time.monotonic()
+            try:
+                while True:
+                    await asyncio.sleep(step_interval)
+                    if gen != self._pulse_generation:
+                        return
+                    elapsed = time.monotonic() - started_at
+                    # Smooth cosine blend between start_hex (Blue) and end_hex (Purple)
+                    mix = 0.5 - 0.5 * math.cos(2.0 * math.pi * elapsed / period)
+                    blended_hex = interpolate_hex(start_hex, end_hex, mix)
+                    async with self._lock:
+                        if (
+                            gen != self._pulse_generation
+                            or self._active_phase != phase
+                            or not self._override_active
+                        ):
+                            return
+                        adapter = self._current_adapter()
+                        step_scene = LightScene(
+                            label=scene.label,
+                            hex=blended_hex,
+                            brightness_pct=scene.brightness_pct,
+                            pulse_hex=end_hex,
+                            pulse_period_seconds=period,
+                        )
+                        step_cfg = {**self._config, "transition_seconds": step_interval}
+                        res = await adapter.apply_scene(step_cfg, step_scene, phase)
+                        self._active_color_hex = blended_hex
+                        self._active_brightness_pct = scene.brightness_pct
+                        self._last_updated_at = datetime.now(timezone.utc).isoformat()
+                        if not res.get("ok"):
+                            self._last_error = str(res.get("error") or "Pulse update failed")
+                            return
+                    await self._emit_status(reason=f"pulse:{phase}")
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                logger.debug("SmartLights pulse loop stopped: %s", exc)
+
+        try:
+            self._pulse_task = asyncio.create_task(_pulse_loop())
+        except RuntimeError:
+            self._pulse_task = None
 
     def _schedule_idle_restore(self) -> None:
         self._cancel_idle_timer()
@@ -2380,10 +2496,13 @@ class SmartLightsController:
     def _scene_for_phase(self, phase: str) -> LightScene:
         scenes = self._config.get("scenes") or default_scenes()
         raw = scenes.get(phase) or default_scenes().get(phase) or default_scenes()["standby"]
+        pulse_raw = raw.get("pulse_hex")
         return LightScene(
             label=str(raw.get("label") or phase),
             hex=normalize_hex(str(raw.get("hex") or "#10B981")),
             brightness_pct=clamp_int(raw.get("brightness_pct", 25), 1, 100, 25),
+            pulse_hex=normalize_hex(str(pulse_raw)) if pulse_raw else None,
+            pulse_period_seconds=float(raw.get("pulse_period_seconds") or 3.6),
         )
 
     async def sync_for_phase(
@@ -2402,6 +2521,7 @@ class SmartLightsController:
             adapter = self._current_adapter()
             if normalized_phase == "idle":
                 self._cancel_idle_timer()
+                self._cancel_pulse_timer()
                 if self._override_active and self._original_snapshot is not None:
                     res = await adapter.restore_state(self._config, self._original_snapshot)
                     restored = self._original_snapshot
@@ -2434,6 +2554,8 @@ class SmartLightsController:
                         self._schedule_idle_restore()
                     return {"ok": True, "deduplicated": True, "status": self.status()}
 
+                self._cancel_pulse_timer()
+
                 # Snapshot original bulb state ONCE before Zephaniah makes its first change
                 if not self._override_active:
                     captured = await adapter.capture_state(self._config)
@@ -2456,6 +2578,9 @@ class SmartLightsController:
                     self._schedule_idle_restore()
                 else:
                     self._cancel_idle_timer()
+
+                if res.get("ok") and scene.pulse_hex:
+                    self._start_scene_pulse(scene, normalized_phase)
 
         await self._emit_status(reason=reason)
         return {**res, "status": self.status()}

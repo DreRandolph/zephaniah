@@ -7,7 +7,11 @@ import type {
   PendingApproval,
   ToolSpecManifest,
 } from '../types';
-import { BrowserZephaniahEngine, type BrowserSnapshot } from '../lib/browserEngine';
+import {
+  BrowserZephaniahEngine,
+  type BrowserSnapshot,
+  isFarewellUtterance,
+} from '../lib/browserEngine';
 import {
   buildApiUrl,
   buildWsUrl,
@@ -75,7 +79,7 @@ export function useZephaniahSocket() {
   const [wakeCueMode, setWakeCueMode] = useState<WakeCueMode>('both');
   const [speechRate, setSpeechRateState] = useState<number>(() => loadSpeechRate());
 
-  // Smart Lighting / Kitchen Lights state
+  // Smart Lighting state
   const browserLightsRef = useRef<BrowserSmartLightsEngine | null>(null);
   const getBrowserLights = useCallback(() => {
     if (!browserLightsRef.current) {
@@ -114,6 +118,8 @@ export function useZephaniahSocket() {
   const userMutedRef = useRef<boolean>(false);
   const isSpeakingRef = useRef<boolean>(false);
   const awakeForCommandRef = useRef<boolean>(false);
+  const assistantStateRef = useRef<AssistantState>('idle');
+  const pendingFarewellRef = useRef<boolean>(false);
   const followUpTimerRef = useRef<number | null>(null);
   const utterancesRef = useRef<SpeechSynthesisUtterance[]>([]);
   const speechKeepAliveRef = useRef<number | null>(null);
@@ -126,6 +132,10 @@ export function useZephaniahSocket() {
   useEffect(() => {
     smartLightsStatusRef.current = smartLightsStatus;
   }, [smartLightsStatus]);
+
+  useEffect(() => {
+    assistantStateRef.current = assistantState;
+  }, [assistantState]);
 
   const setSpeechRate = useCallback((nextRate: number) => {
     const saved = saveSpeechRate(nextRate);
@@ -254,9 +264,13 @@ export function useZephaniahSocket() {
         openFollowUpAfter?: boolean;
         onFinished?: () => void;
         stateDuringSpeech?: AssistantState;
+        endState?: AssistantState;
       }
     ) => {
       if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+        if (options?.endState) {
+          setAssistantState(options.endState);
+        }
         options?.onFinished?.();
         return;
       }
@@ -264,6 +278,9 @@ export function useZephaniahSocket() {
       const spoken = formatTextForSpeech(text);
       const chunks = buildSpeechChunks(spoken, 850);
       if (chunks.length === 0) {
+        if (options?.endState) {
+          setAssistantState(options.endState);
+        }
         options?.onFinished?.();
         return;
       }
@@ -302,12 +319,16 @@ export function useZephaniahSocket() {
               // already running
             }
           }
-          if (options?.openFollowUpAfter && micActiveRef.current && !userMutedRef.current) {
+          if (options?.endState === 'idle') {
+            if (followUpTimerRef.current) window.clearTimeout(followUpTimerRef.current);
+            awakeForCommandRef.current = false;
+            setAssistantState('idle');
+          } else if (options?.openFollowUpAfter && micActiveRef.current && !userMutedRef.current) {
             openFollowUpWindow();
           } else if (pendingApprovalsRef.current.length > 0) {
             setAssistantState('awaiting_approval');
           } else {
-            setAssistantState('standby');
+            setAssistantState(options?.endState ?? 'standby');
           }
           options?.onFinished?.();
         }, 260);
@@ -581,12 +602,20 @@ export function useZephaniahSocket() {
       ) {
         if (
           ev.type === 'transcript' &&
-          ev.payload?.role === 'assistant' &&
-          !userMutedRef.current
+          ev.payload?.role === 'assistant'
         ) {
+          const isFarewell = Boolean(ev.payload?.farewell) || pendingFarewellRef.current;
+          pendingFarewellRef.current = false;
           const spoken = String(ev.payload?.content || '');
-          if (spoken) {
-            speakFullText(spoken, { openFollowUpAfter: micActiveRef.current });
+          if (spoken && !userMutedRef.current) {
+            speakFullText(spoken, {
+              openFollowUpAfter: !isFarewell && micActiveRef.current,
+              endState: isFarewell ? 'idle' : 'standby',
+            });
+          } else if (isFarewell) {
+            if (followUpTimerRef.current) window.clearTimeout(followUpTimerRef.current);
+            awakeForCommandRef.current = false;
+            setAssistantState('idle');
           }
         }
         setEvents((prev) => {
@@ -690,6 +719,7 @@ export function useZephaniahSocket() {
   const sendCommand = useCallback(
     async (text: string, options?: { imageBase64?: string; preferDeepReasoning?: boolean }) => {
       if (!text.trim() && !options?.imageBase64) return;
+      const farewell = isFarewellUtterance(text);
       setBusy(true);
 
       if (effectiveModeRef.current === 'browser') {
@@ -716,16 +746,26 @@ export function useZephaniahSocket() {
             }
           }
           applyBrowserSnapshot(out.snapshot);
+          const endInIdle = Boolean(out.farewell || farewell);
           if (out.spokenText && !userMutedRef.current) {
-            speakFullText(out.spokenText, { openFollowUpAfter: micActiveRef.current });
+            speakFullText(out.spokenText, {
+              openFollowUpAfter: !endInIdle && micActiveRef.current,
+              endState: endInIdle ? 'idle' : out.assistantState,
+            });
           } else {
-            setAssistantState(out.assistantState);
+            if (endInIdle) {
+              if (followUpTimerRef.current) window.clearTimeout(followUpTimerRef.current);
+              awakeForCommandRef.current = false;
+            }
+            setAssistantState(endInIdle ? 'idle' : out.assistantState);
           }
         } finally {
           setBusy(false);
         }
         return;
       }
+
+      pendingFarewellRef.current = farewell;
 
       if (
         sendWs('command', {
@@ -755,6 +795,9 @@ export function useZephaniahSocket() {
           const data = await res.json();
           if (Array.isArray(data.pending_approvals)) {
             setPendingApprovals(data.pending_approvals);
+          }
+          if (data.farewell || farewell) {
+            setAssistantState('idle');
           }
           await refreshState();
         }
@@ -932,6 +975,15 @@ export function useZephaniahSocket() {
           } else {
             void triggerWakeWord(true);
           }
+          return;
+        }
+
+        // Natural farewell ("bye", "see you later", etc.) progresses Zephaniah straight to idle
+        // even if the follow-up window already closed while sitting in standby.
+        if (assistantStateRef.current !== 'idle' && isFarewellUtterance(transcript)) {
+          if (followUpTimerRef.current) window.clearTimeout(followUpTimerRef.current);
+          awakeForCommandRef.current = false;
+          void sendCommand(transcript);
           return;
         }
 

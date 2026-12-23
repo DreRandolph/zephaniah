@@ -14,27 +14,27 @@ const STATE_PALETTE: Record<AssistantState, { stroke: string; label: string; sub
   idle: {
     stroke: '#8a95a5',
     label: 'Idle',
-    sublabel: 'Waiting · Kitchen lights restored',
+    sublabel: 'Waiting for wake word',
   },
   standby: {
     stroke: '#10b981',
     label: 'Standby',
-    sublabel: 'Awaiting "Zephaniah" · Emerald 25%',
+    sublabel: 'Awaiting "Zephaniah"',
   },
   listening: {
     stroke: '#2563eb',
     label: 'Listening',
-    sublabel: 'Wake heard · Royal Blue 25%',
+    sublabel: 'Wake word detected',
   },
   reasoning: {
-    stroke: '#14b8a6',
+    stroke: '#5b5cf6',
     label: 'Reasoning',
-    sublabel: 'Formulating response · Teal 45%',
+    sublabel: 'Formulating response',
   },
   speaking: {
-    stroke: '#14b8a6',
+    stroke: '#6366f1',
     label: 'Responding',
-    sublabel: 'Multimodal output · Teal 45%',
+    sublabel: 'Speaking response',
   },
   awaiting_approval: {
     stroke: '#d96b52',
@@ -42,6 +42,22 @@ const STATE_PALETTE: Record<AssistantState, { stroke: string; label: string; sub
     sublabel: 'Explicit voice or HUD confirmation required',
   },
 };
+
+const RESPONDING_BLUE: readonly [number, number, number] = [37, 99, 235]; // #2563EB
+const RESPONDING_PURPLE: readonly [number, number, number] = [147, 51, 234]; // #9333EA
+
+function blendRgb(
+  a: readonly [number, number, number],
+  b: readonly [number, number, number],
+  mix: number,
+  alpha = 1
+): string {
+  const m = Math.max(0, Math.min(1, mix));
+  const r = Math.round(a[0] + (b[0] - a[0]) * m);
+  const g = Math.round(a[1] + (b[1] - a[1]) * m);
+  const bl = Math.round(a[2] + (b[2] - a[2]) * m);
+  return alpha >= 1 ? `rgb(${r}, ${g}, ${bl})` : `rgba(${r}, ${g}, ${bl}, ${alpha.toFixed(3)})`;
+}
 
 export const OrbVisualizer: React.FC<OrbVisualizerProps> = ({
   state,
@@ -68,10 +84,21 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = ({
     ctx.scale(dpr, dpr);
 
     const palette = STATE_PALETTE[state];
+    const isResponding = state === 'reasoning' || state === 'speaking';
 
     const render = () => {
       phaseRef.current += state === 'reasoning' ? 0.045 : state === 'speaking' ? 0.065 : 0.018;
       const t = phaseRef.current;
+
+      // Smooth cosine blue <-> purple color fluctuation while Zephaniah is responding
+      const colorMix = 0.5 - 0.5 * Math.cos(t * 0.55);
+      const ghostMix = 0.5 - 0.5 * Math.cos(t * 0.55 + Math.PI * 0.42);
+      const primaryStroke = isResponding
+        ? blendRgb(RESPONDING_BLUE, RESPONDING_PURPLE, colorMix)
+        : palette.stroke;
+      const secondaryStroke = isResponding
+        ? blendRgb(RESPONDING_BLUE, RESPONDING_PURPLE, ghostMix, 0.42)
+        : `${palette.stroke}55`;
 
       // Synthetic acoustic envelope when speaking/listening without hardware mic
       const targetLevel =
@@ -91,6 +118,18 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = ({
       ctx.clearRect(0, 0, size, size);
       const cx = size / 2;
       const cy = size / 2;
+
+      // Soft blue <-> purple core aura while responding
+      if (isResponding) {
+        const aura = ctx.createRadialGradient(cx, cy, 8, cx, cy, 74);
+        aura.addColorStop(0, blendRgb(RESPONDING_BLUE, RESPONDING_PURPLE, colorMix, 0.22));
+        aura.addColorStop(0.55, blendRgb(RESPONDING_BLUE, RESPONDING_PURPLE, ghostMix, 0.08));
+        aura.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        ctx.fillStyle = aura;
+        ctx.beginPath();
+        ctx.arc(cx, cy, 74, 0, Math.PI * 2);
+        ctx.fill();
+      }
 
       // Outer graduated chronometer tick ring (60 subtle precision indices)
       const tickRadius = 86;
@@ -136,8 +175,8 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = ({
         else ctx.lineTo(x, y);
       }
       ctx.closePath();
-      ctx.strokeStyle = palette.stroke;
-      ctx.lineWidth = 1.8;
+      ctx.strokeStyle = primaryStroke;
+      ctx.lineWidth = 1.9;
       ctx.stroke();
 
       // Secondary counter-phase ghost ring
@@ -153,8 +192,8 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = ({
         else ctx.lineTo(x, y);
       }
       ctx.closePath();
-      ctx.strokeStyle = `${palette.stroke}55`;
-      ctx.lineWidth = 1;
+      ctx.strokeStyle = secondaryStroke;
+      ctx.lineWidth = 1.1;
       ctx.stroke();
 
       // Central live acoustic waveform oscilloscope
@@ -175,15 +214,15 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = ({
         if (x === 0) ctx.moveTo(px, py);
         else ctx.lineTo(px, py);
       }
-      ctx.strokeStyle = palette.stroke;
-      ctx.lineWidth = 1.6;
+      ctx.strokeStyle = primaryStroke;
+      ctx.lineWidth = 1.7;
       ctx.stroke();
 
       // Sweep telemetry arc during reasoning
       if (state === 'reasoning' || state === 'awaiting_approval') {
         ctx.beginPath();
         ctx.arc(cx, cy, 76, t * 1.5, t * 1.5 + Math.PI * 0.55);
-        ctx.strokeStyle = palette.stroke;
+        ctx.strokeStyle = primaryStroke;
         ctx.lineWidth = 2;
         ctx.lineCap = 'round';
         ctx.stroke();
@@ -197,6 +236,7 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = ({
   }, [state, audioLevel]);
 
   const palette = STATE_PALETTE[state];
+  const isResponding = state === 'reasoning' || state === 'speaking';
 
   return (
     <div className="flex flex-col items-center justify-center py-3 select-none">
@@ -221,8 +261,8 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = ({
       <div className="mt-2 text-center">
         <div className="flex items-center justify-center gap-2">
           <span
-            className="inline-block h-1.5 w-1.5 rounded-full"
-            style={{ backgroundColor: palette.stroke }}
+            className={`inline-block h-1.5 w-1.5 rounded-full ${isResponding ? 'animate-responding-dot' : ''}`}
+            style={isResponding ? undefined : { backgroundColor: palette.stroke }}
           />
           <span className="font-mono-tech text-[11px] font-medium uppercase tracking-[0.16em] text-[#eceff3]">
             {palette.label}

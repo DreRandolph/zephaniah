@@ -30,6 +30,42 @@ logger = logging.getLogger("zephaniah.live_session")
 
 CONFIRM_PHRASES = {"confirm", "approve", "approved", "proceed", "authorize", "yes proceed", "execute"}
 DENY_PHRASES = {"deny", "abort", "cancel", "reject", "stop", "no", "decline"}
+
+FAREWELL_PATTERN = re.compile(
+    r"^\s*(?:(?:ok(?:ay)?|alright|all\s+right|well|hey|cool|great|awesome|got\s+it|thanks|thank\s+you|zephaniah)[,\s.!]+)*"
+    r"(?:"
+    r"bye(?:\s+bye)?|"
+    r"good\s*bye|"
+    r"good\s*night|"
+    r"night(?:\s+night)?|"
+    r"see\s+ya(?:\s+later)?|"
+    r"see\s+you(?:\s+(?:later|soon|tomorrow|around|next\s+time))?|"
+    r"catch\s+you\s+later|"
+    r"talk\s+to\s+you\s+later|"
+    r"speak\s+(?:to|with)\s+you\s+later|"
+    r"have\s+a\s+good\s+(?:night|evening|one|day)|"
+    r"take\s+care|"
+    r"peace\s+out|"
+    r"cya|ttyl|"
+    r"later(?:\s+zephaniah)?|"
+    r"i'?m\s+(?:all\s+)?done|we'?re\s+(?:all\s+)?done|"
+    r"that'?s\s+all(?:\s+for\s+now)?|that\s+will\s+be\s+all|"
+    r"go\s+to\s+sleep|go\s+idle|stand\s+down|dismiss(?:ed)?"
+    r")"
+    r"(?:[\s,]+(?:for\s+now|zephaniah|buddy|man|my\s+friend|thanks|thank\s+you))*"
+    r"[\s.!?]*$",
+    re.IGNORECASE,
+)
+
+
+def is_farewell_utterance(text: str) -> bool:
+    """Return True when the user says a farewell/dismissal phrase (e.g. 'bye', 'see you later')."""
+    cleaned = (text or "").strip()
+    if not cleaned or len(cleaned) > 100:
+        return False
+    return bool(FAREWELL_PATTERN.match(cleaned))
+
+
 DEEP_REASONING_HINTS = (
     "architect",
     "code review",
@@ -405,19 +441,26 @@ class LiveSessionOrchestrator:
         self.memory.working.assistant_state = "reasoning"
         await self.events.emit("state_change", {"state": "reasoning"})
 
+        end_in_idle = is_farewell_utterance(cleaned)
+
         # 2. Decide model tier (strongest accessible reasoning model for planning / code review / PRO)
         use_pro = prefer_deep_reasoning or any(h in lowered for h in DEEP_REASONING_HINTS)
 
         if self._genai_client is not None:
             try:
                 return await self._run_gemini_turn(
-                    cleaned, image_base64=image_base64, use_pro=use_pro
+                    cleaned,
+                    image_base64=image_base64,
+                    use_pro=use_pro,
+                    end_in_idle=end_in_idle,
                 )
             except Exception as exc:
                 logger.warning("Gemini API call failed (%s); falling back to local orchestrator.", exc)
 
         # 3. Local Deterministic Orchestrator (works offline / without API key)
-        return await self._run_local_orchestrator(cleaned, image_base64=image_base64)
+        return await self._run_local_orchestrator(
+            cleaned, image_base64=image_base64, end_in_idle=end_in_idle
+        )
 
     async def _run_gemini_turn(
         self,
@@ -425,6 +468,7 @@ class LiveSessionOrchestrator:
         *,
         image_base64: Optional[str] = None,
         use_pro: bool = False,
+        end_in_idle: bool = False,
     ) -> Dict[str, Any]:
         from google.genai import types  # type: ignore
 
@@ -537,13 +581,19 @@ class LiveSessionOrchestrator:
         if not final_text:
             final_text = "Completed the requested operations. Telemetry has been logged to the HUD."
 
-        return await self._finalize_reply(final_text, tool_calls=executed_calls, model_used=model_name)
+        return await self._finalize_reply(
+            final_text,
+            tool_calls=executed_calls,
+            model_used=model_name,
+            end_in_idle=end_in_idle,
+        )
 
     async def _run_local_orchestrator(
         self,
         text: str,
         *,
         image_base64: Optional[str] = None,
+        end_in_idle: bool = False,
     ) -> Dict[str, Any]:
         """Intelligent offline intent-to-tool router preserving Zephaniah's persona."""
         lowered = text.lower()
@@ -783,13 +833,13 @@ class LiveSessionOrchestrator:
                     tool_calls=tool_calls,
                     model_used="local-orchestrator",
                 )
-            if any(k in lowered for k in ("teal", "respond", "speaking")):
+            if any(k in lowered for k in ("teal", "purple", "respond", "speaking")):
                 res = await self.router.execute(
                     "set_kitchen_lights_state", {"phase": "responding"}, actor="local_orchestrator"
                 )
                 tool_calls.append(res)
                 return await self._finalize_reply(
-                    res.get("result", {}).get("summary") or "Set kitchen lights to Responding teal at 45%.",
+                    res.get("result", {}).get("summary") or "Set lights to Responding blue-purple pulse at 45%.",
                     tool_calls=tool_calls,
                     model_used="local-orchestrator",
                 )
@@ -799,14 +849,14 @@ class LiveSessionOrchestrator:
                 )
                 tool_calls.append(res)
                 return await self._finalize_reply(
-                    res.get("result", {}).get("summary") or "Set kitchen lights to Standby emerald green at 25%.",
+                    res.get("result", {}).get("summary") or "Set lights to Standby emerald green at 25%.",
                     tool_calls=tool_calls,
                     model_used="local-orchestrator",
                 )
             res = await self.router.execute("get_kitchen_lights_status", {}, actor="local_orchestrator")
             tool_calls.append(res)
             return await self._finalize_reply(
-                res.get("result", {}).get("summary") or "Kitchen lights sync is active.",
+                res.get("result", {}).get("summary") or "Smart lights sync is active.",
                 tool_calls=tool_calls,
                 model_used="local-orchestrator",
             )
@@ -822,12 +872,17 @@ class LiveSessionOrchestrator:
                 model_used="local-orchestrator",
             )
 
-        # Natural conversation handling (greetings, check-ins, banter, venting, questions)
+        # Natural conversation handling (greetings, farewells, check-ins, banter, venting, questions)
         reply = self._compose_conversational_reply(text, lowered)
         self.memory.add_episodic_memory(
             summary=f"Conversation with user: {text[:240]}", category="conversation"
         )
-        return await self._finalize_reply(reply, tool_calls=tool_calls, model_used="local-orchestrator")
+        return await self._finalize_reply(
+            reply,
+            tool_calls=tool_calls,
+            model_used="local-orchestrator",
+            end_in_idle=end_in_idle,
+        )
 
     def _compose_conversational_reply(self, text: str, lowered: str) -> str:
         """Warm, Jarvis-inspired conversational fallback when GEMINI_API_KEY is not configured."""
@@ -838,6 +893,11 @@ class LiveSessionOrchestrator:
             if first_token.isalpha() and len(first_token) <= 20:
                 user_name = first_token
         addr = f", {user_name}" if user_name else ""
+
+        if is_farewell_utterance(text):
+            if "night" in lowered:
+                return f"Goodnight{addr}. Standing down—just call my name whenever you need me."
+            return f"See you later{addr}. Standing down until you call me."
 
         if re.search(r"\b(hi|hello|hey|good morning|good afternoon|good evening|yo|sup|what's up|whats up)\b", lowered):
             return (
@@ -910,6 +970,7 @@ class LiveSessionOrchestrator:
         *,
         tool_calls: List[Dict[str, Any]],
         model_used: str,
+        end_in_idle: bool = False,
     ) -> Dict[str, Any]:
         # Adapt conciseness in Deep Work mode
         if self.memory.working.deep_work_mode and len(reply) > 260:
@@ -922,7 +983,7 @@ class LiveSessionOrchestrator:
             role="assistant",
             content=reply,
             source=model_used,
-            metadata={"tool_count": len(tool_calls)},
+            metadata={"tool_count": len(tool_calls), "farewell": end_in_idle},
         )
         if self.memory.working.assistant_state != "awaiting_approval":
             self.memory.working.assistant_state = "speaking"
@@ -935,18 +996,24 @@ class LiveSessionOrchestrator:
                 "content": reply,
                 "source": model_used,
                 "tool_count": len(tool_calls),
+                "farewell": end_in_idle,
             },
         )
 
         if self.memory.working.assistant_state != "awaiting_approval":
-            self.memory.working.assistant_state = "standby"
-            await self.events.emit("state_change", {"state": "standby"})
+            final_state = "idle" if end_in_idle else "standby"
+            self.memory.working.assistant_state = final_state
+            payload: Dict[str, Any] = {"state": final_state}
+            if end_in_idle:
+                payload["reason"] = "user_farewell"
+            await self.events.emit("state_change", payload)
 
         return {
             "ok": True,
             "reply": reply,
             "model_used": model_used,
             "tool_calls": tool_calls,
+            "farewell": end_in_idle,
             "pending_approvals": self.router.list_pending_approvals(),
         }
 

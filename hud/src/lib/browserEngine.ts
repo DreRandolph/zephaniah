@@ -213,6 +213,15 @@ function scoreTextMatch(haystack: string, query: string): number {
   return hits / qTokens.length;
 }
 
+const FAREWELL_RE =
+  /^\s*(?:(?:ok(?:ay)?|alright|all\s+right|well|hey|cool|great|awesome|got\s+it|thanks|thank\s+you|zephaniah)[,\s.!]+)*(?:bye(?:\s+bye)?|good\s*bye|good\s*night|night(?:\s+night)?|see\s+ya(?:\s+later)?|see\s+you(?:\s+(?:later|soon|tomorrow|around|next\s+time))?|catch\s+you\s+later|talk\s+to\s+you\s+later|speak\s+(?:to|with)\s+you\s+later|have\s+a\s+good\s+(?:night|evening|one|day)|take\s+care|peace\s+out|cya|ttyl|later(?:\s+zephaniah)?|i'?m\s+(?:all\s+)?done|we'?re\s+(?:all\s+)?done|that'?s\s+all(?:\s+for\s+now)?|that\s+will\s+be\s+all|go\s+to\s+sleep|go\s+idle|stand\s+down|dismiss(?:ed)?)(?:[\s,]+(?:for\s+now|zephaniah|buddy|man|my\s+friend|thanks|thank\s+you))*[\s.!?]*$/i;
+
+export function isFarewellUtterance(text: string): boolean {
+  const clean = (text || '').trim();
+  if (!clean || clean.length > 100) return false;
+  return FAREWELL_RE.test(clean);
+}
+
 export interface BrowserSnapshot {
   health: HealthResponse;
   memory: MemoryOverview;
@@ -225,6 +234,7 @@ export interface CommandTurnOutput {
   emittedEvents: HudEvent[];
   spokenText?: string;
   assistantState: AssistantState;
+  farewell?: boolean;
   snapshot: BrowserSnapshot;
   resolvedModel?: { slot: 'live' | 'reasoning'; model: string };
 }
@@ -1194,6 +1204,13 @@ export class BrowserZephaniahEngine {
       };
     }
 
+    if (isFarewellUtterance(clean)) {
+      const reply = /night/i.test(clean)
+        ? "Goodnight. Standing down—just call my name whenever you need me."
+        : "See you later. Standing down until you call me.";
+      return { reply, awaitingApproval: false };
+    }
+
     // Default helpful conversational response when no Gemini API key is set yet
     this.addEpisode(`User said: ${clean}`, 'conversation');
     return {
@@ -1209,6 +1226,7 @@ export class BrowserZephaniahEngine {
   ): Promise<CommandTurnOutput> {
     const clean = text.trim();
     const emitted: HudEvent[] = [];
+    const farewell = isFarewellUtterance(clean);
 
     // Voice/text confirmation shortcut when Tier 3 approval is pending
     if (this.state.pendingApprovals.length > 0) {
@@ -1276,6 +1294,7 @@ export class BrowserZephaniahEngine {
       this.pushEvent('transcript', {
         role: 'assistant',
         content: reply,
+        farewell,
       })
     );
 
@@ -1295,7 +1314,10 @@ export class BrowserZephaniahEngine {
       assistantState:
         awaitingApproval || this.state.pendingApprovals.length > 0
           ? 'awaiting_approval'
-          : 'standby',
+          : farewell
+            ? 'idle'
+            : 'standby',
+      farewell,
       snapshot: this.getSnapshot(snapshotConfig),
       resolvedModel,
     };

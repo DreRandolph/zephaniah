@@ -370,7 +370,7 @@ const SettingsModalInner: React.FC<SettingsModalProps> = ({
 
   const updateScene = (
     key: 'wake_word' | 'responding' | 'standby',
-    patch: Partial<{ hex: string; brightness_pct: number }>
+    patch: Partial<{ hex: string; pulse_hex: string | null; brightness_pct: number }>
   ) => {
     setLightsDraft((prev) => ({
       ...prev,
@@ -1469,17 +1469,32 @@ const SettingsModalInner: React.FC<SettingsModalProps> = ({
                       key={key}
                       className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-[#141820] border border-white/[0.06] px-2.5 py-2"
                     >
-                      <div className="flex items-center gap-2 min-w-[140px]">
-                        <input
-                          type="color"
-                          value={scene.hex}
-                          onChange={(e) => updateScene(key, { hex: e.target.value.toUpperCase() })}
-                          className="h-6 w-7 cursor-pointer rounded border border-white/[0.15] bg-transparent p-0"
-                        />
+                      <div className="flex items-center gap-2 min-w-[165px]">
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="color"
+                            value={scene.hex}
+                            onChange={(e) => updateScene(key, { hex: e.target.value.toUpperCase() })}
+                            className="h-6 w-7 cursor-pointer rounded border border-white/[0.15] bg-transparent p-0"
+                            title={key === 'responding' ? 'Primary responding color (Blue)' : `${title} color`}
+                          />
+                          {key === 'responding' && (
+                            <input
+                              type="color"
+                              value={scene.pulse_hex || '#9333EA'}
+                              onChange={(e) =>
+                                updateScene(key, { pulse_hex: e.target.value.toUpperCase() })
+                              }
+                              className="h-6 w-7 cursor-pointer rounded border border-white/[0.15] bg-transparent p-0"
+                              title="Secondary responding pulse color (Purple)"
+                            />
+                          )}
+                        </div>
                         <div>
                           <div className="text-[11px] font-medium text-[#eceff3]">{title}</div>
                           <div className="font-mono-tech text-[9px] text-[#7c8594]">
                             {sub} · {scene.hex}
+                            {key === 'responding' && scene.pulse_hex ? ` ↔ ${scene.pulse_hex}` : ''}
                           </div>
                         </div>
                       </div>
@@ -1518,7 +1533,7 @@ const SettingsModalInner: React.FC<SettingsModalProps> = ({
                     <div className="text-[11px] font-medium text-[#eceff3]">Waiting / Idle</div>
                     <div className="font-mono-tech text-[9px] text-[#8e96a4]">
                       Automatically restores your exact pre-Zephaniah color, brightness &amp; power after{' '}
-                      {lightsDraft.idle_timeout_seconds}s
+                      {lightsDraft.idle_timeout_seconds}s or immediately when you say &ldquo;bye&rdquo; / &ldquo;see you later&rdquo;
                     </div>
                   </div>
                   <span className="font-mono-tech text-[10px] text-[#10b981]">AUTO RESTORE</span>

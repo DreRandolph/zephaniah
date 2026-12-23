@@ -17,6 +17,8 @@ export interface LightSceneConfig {
   label: string;
   hex: string;
   brightness_pct: number;
+  pulse_hex?: string | null;
+  pulse_period_seconds?: number;
   rgb?: number[];
   hue?: number;
   saturation?: number;
@@ -213,10 +215,12 @@ export const DEFAULT_SMART_LIGHTS_CONFIG: SmartLightsConfig = {
       rgb: [37, 99, 235],
     },
     responding: {
-      label: 'Responding · Vivid Teal',
-      hex: '#14B8A6',
+      label: 'Responding · Blue ↔ Purple',
+      hex: '#2563EB',
+      pulse_hex: '#9333EA',
+      pulse_period_seconds: 3.6,
       brightness_pct: 45,
-      rgb: [20, 184, 166],
+      rgb: [37, 99, 235],
     },
     standby: {
       label: 'Standby · Emerald Green',
@@ -320,12 +324,21 @@ export function mergeSmartLightsConfig(
   base: SmartLightsConfig,
   patch: Partial<SmartLightsConfig>
 ): SmartLightsConfig {
+  const rawResponding = { ...base.scenes.responding, ...(patch.scenes?.responding || {}) };
+  const isLegacyTeal =
+    rawResponding.hex.toUpperCase() === '#14B8A6' &&
+    !patch.scenes?.responding?.pulse_hex &&
+    rawResponding.label.toLowerCase().includes('teal');
+  const respondingScene = isLegacyTeal
+    ? { ...DEFAULT_SMART_LIGHTS_CONFIG.scenes.responding, brightness_pct: rawResponding.brightness_pct }
+    : rawResponding;
+
   return {
     ...base,
     ...patch,
     scenes: {
       wake_word: { ...base.scenes.wake_word, ...(patch.scenes?.wake_word || {}) },
-      responding: { ...base.scenes.responding, ...(patch.scenes?.responding || {}) },
+      responding: respondingScene,
       standby: { ...base.scenes.standby, ...(patch.scenes?.standby || {}) },
     },
     simulator_baseline: {
@@ -379,6 +392,8 @@ export class BrowserSmartLightsEngine {
   private current: { on: boolean; hex: string; rgb: number[]; brightness_pct: number };
   private lastError: string | null = null;
   private lastUpdatedAt: string | null = null;
+  private pulseTimer: number | null = null;
+  private pulseGeneration = 0;
 
   constructor() {
     this.config = loadLocalSmartLightsConfig();
@@ -399,6 +414,48 @@ export class BrowserSmartLightsEngine {
         // ignore
       }
     }
+  }
+
+  private stopPulse() {
+    this.pulseGeneration += 1;
+    if (this.pulseTimer !== null && typeof window !== 'undefined') {
+      window.clearInterval(this.pulseTimer);
+      this.pulseTimer = null;
+    }
+  }
+
+  private startPulse(phase: LightingPhase, scene: LightSceneConfig) {
+    this.stopPulse();
+    if (typeof window === 'undefined' || !scene.pulse_hex) return;
+    const startRgb = hexToRgb(scene.hex);
+    const endRgb = hexToRgb(scene.pulse_hex);
+    if (startRgb[0] === endRgb[0] && startRgb[1] === endRgb[1] && startRgb[2] === endRgb[2]) return;
+    const periodMs = Math.max(1200, Math.min(12000, Math.round((scene.pulse_period_seconds || 3.6) * 1000)));
+    const intervalMs = this.config.provider === 'simulator' ? 300 : 800;
+    const gen = this.pulseGeneration;
+    const startedAt = Date.now();
+
+    this.pulseTimer = window.setInterval(() => {
+      if (gen !== this.pulseGeneration || this.activePhase !== phase || !this.overrideActive) {
+        this.stopPulse();
+        return;
+      }
+      const mix = 0.5 - 0.5 * Math.cos((2 * Math.PI * (Date.now() - startedAt)) / periodMs);
+      const blended: [number, number, number] = [
+        Math.round(startRgb[0] + (endRgb[0] - startRgb[0]) * mix),
+        Math.round(startRgb[1] + (endRgb[1] - startRgb[1]) * mix),
+        Math.round(startRgb[2] + (endRgb[2] - startRgb[2]) * mix),
+      ];
+      const blendedHex = `#${blended.map((c) => c.toString(16).padStart(2, '0')).join('').toUpperCase()}`;
+      this.current = {
+        on: true,
+        hex: blendedHex,
+        rgb: [...blended],
+        brightness_pct: scene.brightness_pct,
+      };
+      this.lastUpdatedAt = new Date().toISOString();
+      void this.dispatchScene(phase, { ...scene, hex: blendedHex }, blended);
+    }, intervalMs);
   }
 
   private persistSnapshot(snap: BulbStateSnapshot | null) {
@@ -519,7 +576,7 @@ export class BrowserSmartLightsEngine {
       ok: false,
       provider,
       devices: [],
-      error: `Direct ${provider} discovery requires Zephaniah's local Python backend (for OAuth refresh / local LAN / CORS). Connect your backend in AI & Runtime settings.`,
+      error: `Direct ${provider} discovery requires Zephaniah's backend (Render or local Python). Connect your backend in AI & Runtime settings.`,
     };
   }
 
@@ -527,6 +584,7 @@ export class BrowserSmartLightsEngine {
     if (!this.config.enabled && !force) return this.getStatus();
 
     if (phase === 'idle') {
+      this.stopPulse();
       if (this.overrideActive && this.originalSnapshot) {
         await this.dispatchRestore(this.originalSnapshot);
         const restored = this.originalSnapshot;
@@ -550,6 +608,8 @@ export class BrowserSmartLightsEngine {
       return this.getStatus();
     }
 
+    this.stopPulse();
+
     if (!this.overrideActive) {
       const captured = await this.captureOriginal();
       this.persistSnapshot(captured);
@@ -567,6 +627,9 @@ export class BrowserSmartLightsEngine {
       brightness_pct: scene.brightness_pct,
     };
     this.lastUpdatedAt = new Date().toISOString();
+    if (scene.pulse_hex) {
+      this.startPulse(phase, scene);
+    }
     return this.getStatus();
   }
 

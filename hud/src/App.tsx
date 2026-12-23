@@ -1,6 +1,5 @@
 import { useState } from 'react';
 import {
-  Lightbulb,
   PanelRightClose,
   PanelRightOpen,
   Settings,
@@ -9,7 +8,6 @@ import {
 } from 'lucide-react';
 import { ActionFeed } from './components/ActionFeed';
 import { CommandBar } from './components/CommandBar';
-import { KitchenLightsCard } from './components/KitchenLightsCard';
 import { KnowledgePanel } from './components/KnowledgePanel';
 import { OrbVisualizer } from './components/OrbVisualizer';
 import { SettingsModal, type SettingsTab } from './components/SettingsModal';
@@ -144,26 +142,6 @@ export function App() {
           </div>
 
           <div className="flex items-center gap-2">
-            {/* Compact Kitchen Lights Pill (visible on all screen sizes, opens Lights tab) */}
-            <button
-              id="header-kitchen-lights-btn"
-              type="button"
-              onClick={() => openSettings('lights')}
-              title={`${smartLightsStatus.room_name} Lights (${smartLightsStatus.active_phase}) — Click to configure`}
-              className="flex items-center gap-1.5 rounded bg-[#141820] border border-white/[0.07] px-2 py-1 font-mono-tech text-[10px] text-[#cfd5de] hover:border-[#10b981]/50 transition-colors"
-            >
-              <Lightbulb
-                className="h-3 w-3 transition-colors duration-300"
-                style={{
-                  color: smartLightsStatus.current.on ? smartLightsStatus.current.hex : '#64748b',
-                }}
-              />
-              <span className="hidden lg:inline">{smartLightsStatus.room_name}</span>
-              <span className="text-[#8e96a4]">
-                {smartLightsStatus.current.on ? `${smartLightsStatus.current.brightness_pct}%` : 'OFF'}
-              </span>
-            </button>
-
             {/* Hybrid Runtime / WebSocket Link Indicator (opens Settings) */}
             <button
               id="connection-status-btn"
@@ -217,12 +195,12 @@ export function App() {
               <span className="hidden sm:inline">Deep Work</span>
             </button>
 
-            {/* Connection & AI Settings Button */}
+            {/* Settings Button */}
             <button
               id="settings-toggle-btn"
               type="button"
               onClick={() => openSettings('runtime')}
-              title="Connection, AI & Kitchen Lights Settings"
+              title="Settings"
               className="flex h-7 w-7 items-center justify-center rounded bg-[#141820] border border-white/[0.07] text-[#949da9] hover:border-[#d8a657]/45 hover:text-[#eceff3] transition-colors"
             >
               <Settings className="h-3.5 w-3.5" />
@@ -247,24 +225,15 @@ export function App() {
 
         {/* Main HUD Workspace */}
         <div className="relative flex flex-1 min-h-0 overflow-hidden">
-          {/* Left Acoustic, Smart Lights & Telemetry Column */}
-          <section className="hidden md:flex w-[256px] shrink-0 flex-col justify-between gap-3 border-r border-white/[0.08] bg-[#0d1015]/80 p-3.5 overflow-y-auto">
-            <div className="space-y-3">
-              <OrbVisualizer
-                state={assistantState}
-                audioLevel={audioLevel}
-                micActive={micActive}
-                wakewordName={health?.wake_word.wakeword_name || 'Zephaniah'}
-                onOrbClick={handleOrbClick}
-              />
-
-              <KitchenLightsCard
-                status={smartLightsStatus}
-                onPreviewPhase={previewSmartLightPhase}
-                onRestore={restoreSmartLights}
-                onOpenSettings={() => openSettings('lights')}
-              />
-            </div>
+          {/* Left Acoustic & Telemetry Column */}
+          <section className="hidden md:flex w-[240px] shrink-0 flex-col justify-between gap-3 border-r border-white/[0.08] bg-[#0d1015]/80 p-3.5 overflow-y-auto">
+            <OrbVisualizer
+              state={assistantState}
+              audioLevel={audioLevel}
+              micActive={micActive}
+              wakewordName={health?.wake_word.wakeword_name || 'Zephaniah'}
+              onOrbClick={handleOrbClick}
+            />
 
             {/* Compact Working Context Telemetry Readout */}
             <div className="space-y-2 border-t border-white/[0.08] pt-3">
